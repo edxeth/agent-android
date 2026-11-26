@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Fake curl for agent-android host tests. Only the phone's CDP port answers /json/version, as the browser
+# package in $FAKE_DIR/cdp_package. /json/list and /json/close work on the tab ids in $FAKE_DIR/cdp_targets.
+printf '%s\n' "$*" >> "$FAKE_DIR/curl_calls"
+case "$*" in
+	*/json/close/*) for a; do id="${a##*/json/close/}"; p="${a#*127.0.0.1:}"; p="${p%%/*}"; done; [ -e "$FAKE_DIR/cdp_close_fails" ] && exit 22; [ -e "$FAKE_DIR/cdp_close_fails_$p" ] && exit 22; [ -e "$FAKE_DIR/cdp_targets" ] && sed -i "/^$id\$/d" "$FAKE_DIR/cdp_targets"; exit 0 ;;
+	*/json/list*) [ -e "$FAKE_DIR/cdp_list_fails" ] && exit 7; printf '['; sed 's/.*/{"id":"&"}/' "$FAKE_DIR/cdp_targets" 2>/dev/null | paste -sd,; printf ']\n' ;;
+	*api.github.com/repos/*/releases*) cat "$FAKE_DIR/releases.json" 2>/dev/null || exit 22 ;;
+	*github.test/*)
+		# A download: --output FILE names the target; the .sha256 asset and the APK come from the fake folder.
+		out=""; prev=""; for a; do [ "$prev" = "--output" ] && out="$a"; prev="$a"; done
+		case "$*" in *.sha256*) cp "$FAKE_DIR/download_sum" "$out" ;; *) cp "$FAKE_DIR/download_apk" "$out" ;; esac ;;
+	*127.0.0.1:9233/json/version*) printf '{"Android-Package": "com.brave.browser"}\n' ;;
+	*127.0.0.1:9223/json/version*) printf '{"Android-Package": "%s"}\n' "$(cat "$FAKE_DIR/cdp_package" 2>/dev/null || echo io.github.jqssun.helium)" ;;
+	*) exit 7 ;;
+esac

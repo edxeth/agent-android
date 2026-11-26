@@ -1,0 +1,3028 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-android"
+CONFIG_FILE="$CONFIG_DIR/config"
+DEFAULT_SCRCPY_SERVER_PATH="/usr/local/share/scrcpy/scrcpy-server"
+DEFAULT_SCRCPY_ICON_DIR="/usr/local/share/icons/hicolor/256x256/apps"
+DEFAULT_RECONNECT_ATTEMPTS="12"
+DEFAULT_RECONNECT_DELAY="3"
+CDP_FIXED_PORT="9223"
+CDP_REMOTE_SOCKET="localabstract:chrome_devtools_remote"
+CDP_PACKAGE="io.github.jqssun.helium"
+CONFIG_FAILURE_STATUS="3"
+BOOTSTRAP_REQUIRED_STATUS="4"
+# Browser name used in DevTools messages; the emulator path overrides it.
+CDP_BROWSER_LABEL="Titanium"
+
+DEFAULT_ANDROID_SDK="$HOME/Android/Sdk"
+EMULATOR_AVD_NAME="daily"
+# ADB names an emulator emulator-<console port>.
+EMULATOR_CONSOLE_PORT="5554"
+EMULATOR_SERIAL="emulator-$EMULATOR_CONSOLE_PORT"
+# 9221 and 9224-9229 belong to ios_webkit_debug_proxy, 9222 to local Chromium, 9223 to the phone.
+EMULATOR_CDP_PORT="9233"
+# The emulator's browser: any Chromium build for x86_64 that keeps Chromium's launcher activity and its
+# DevTools socket. Brave is one; the phone's Titanium ships only ARM builds, which crash under the
+# emulator's ARM translation. To change the browser, change the package, the label and the three
+# update settings here.
+EMULATOR_CDP_PACKAGE="com.brave.browser"
+EMULATOR_CDP_ACTIVITY="com.google.android.apps.chrome.Main"
+EMULATOR_CDP_LABEL="Brave"
+# Where "emulator update-browser" finds new versions: the GitHub repository, the APK for x86_64 in a
+# release, and the pattern of the titles of full releases (Brave also publishes Nightly and Beta there).
+EMULATOR_BROWSER_REPO="brave/brave-browser"
+EMULATOR_BROWSER_APK="BraveMonox64.apk"
+EMULATOR_BROWSER_RELEASE="^Release v"
+EMULATOR_WINDOW_TITLE="Android emulator ($EMULATOR_AVD_NAME)"
+EMULATOR_LOG_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/agent-android/emulator.log"
+# Boot polls every 2 seconds for up to 90 attempts; a cold boot takes about 30 to 80 seconds.
+EMULATOR_BOOT_ATTEMPTS="90"
+EMULATOR_BOOT_POLL_SECONDS="2"
+EMULATOR_DEVTOOLS_ATTEMPTS="60"
+EMULATOR_STOP_ATTEMPTS="30"
+# Agents share one emulator screen. A turn holds this lock while a command acts on the screen or the
+# device; the kernel frees it when the holder exits, also when a time limit kills it.
+# A fixed path per emulator, so every caller shares one lock whatever its XDG_STATE_HOME.
+EMULATOR_LOCK_FILE="$HOME/.local/state/agent-android/emulator-$EMULATOR_CONSOLE_PORT.lock"
+# The night mode and rotation that a running turn saved; a killed turn leaves it for the next turn to restore.
+EMULATOR_TURN_STATE_FILE="$HOME/.local/state/agent-android/emulator-$EMULATOR_CONSOLE_PORT.turn-state"
+EMULATOR_LOCK_FD=""
+# Exit status when another holder keeps the lock past the wait; agent-ios sim reserve uses the same code.
+EMULATOR_BUSY_STATUS="3"
+EMULATOR_TURN_WAIT="50"
+EMULATOR_TURN_MAX="120"
+# A boot by another caller takes about 60 to 100 seconds, so a start waits longer than a turn, and less
+# than the 150 seconds that agents give the whole boot command.
+EMULATOR_START_LOCK_WAIT="120"
+# A turn acts on one target: the emulator unless --phone points these at the phone.
+TURN_TARGET="emulator"
+TURN_SERIAL="$EMULATOR_SERIAL"
+TURN_LOCK_FILE="$EMULATOR_LOCK_FILE"
+TURN_STATE_FILE="$EMULATOR_TURN_STATE_FILE"
+TURN_PACKAGE="$EMULATOR_CDP_PACKAGE"
+TURN_LABEL="$EMULATOR_CDP_LABEL"
+# The phone's turn lock and saved state have fixed names: the phone's serial appears in no path.
+PHONE_LOCK_FILE="$HOME/.local/state/agent-android/phone.lock"
+PHONE_TURN_STATE_FILE="$HOME/.local/state/agent-android/phone.turn-state"
+# One file per agent-browser session of "ab": the DevTools target ids of the tabs that the agent opened.
+AB_STATE_DIR="$HOME/.local/state/agent-android/tabs"
+# Exit status of "ab" when the agent has no tab of its own.
+AB_NO_TAB_STATUS="4"
+# agent-browser commands that need the screen: a tab draws and takes touches only while it is in front.
+AB_SCREEN_VERBS="open screenshot front pdf record"
+# The agent-browser commands that ab passes on. batch, tab selection, read and session commands are not
+# among them: they reach other tabs or sessions, or load a page without the port link of open.
+AB_VERBS="open front close tab click dblclick type fill press keyboard hover focus check uncheck select drag upload download scroll scrollintoview wait screenshot pdf snapshot eval back forward reload get is find mouse set network cookies storage diff trace profiler record console errors highlight clipboard"
+# Process names of agent programs. An ancestor with one of these names is the agent; without one, the
+# nearest ancestor that is no shell or wrapper is.
+AB_AGENT_COMMANDS="${AGENT_ANDROID_AGENT_COMMANDS:-pi claude codex opencode gemini aider goose amp droid crush cursor-agent}"
+# The MetaMask test wallet on the emulator holds no real money. Its password sits in this file as a
+# PASSWORD= line, so the emulator can unlock MetaMask without a person.
+EMULATOR_WALLET_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/android-wallets/emulator-test-wallets.txt"
+METAMASK_PACKAGE="io.metamask"
+# A cold MetaMask start shows its password screen after about 5 to 15 seconds; polls run about every 3 seconds.
+METAMASK_UNLOCK_ATTEMPTS="20"
+# Cold boot on every start: a Quick Boot snapshot also restores the disk, so a crash would lose data.
+EMULATOR_ARGS=(-avd "$EMULATOR_AVD_NAME" -port "$EMULATOR_CONSOLE_PORT" -no-snapshot -no-audio -no-boot-anim -gpu host)
+# The emulator's Qt window needs XWayland on a Wayland session.
+EMULATOR_WINDOW_ENV=(QT_QPA_PLATFORM=xcb)
+# The emulator has only software video encoders: scrcpy measured about 9 fps at 1080x2400 and about
+# 20 fps at 1024 px, so a windowless emulator is mirrored at this size.
+EMULATOR_MIRROR_MAX_SIZE="1024"
+EMULATOR_MIRROR_ARGS=(--window-title "$EMULATOR_WINDOW_TITLE" --max-size "$EMULATOR_MIRROR_MAX_SIZE")
+EMULATOR_MIRROR_LOG_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/agent-android/mirror.log"
+# On this AMD iGPU + NVIDIA laptop, plain -gpu host takes Vulkan from NVIDIA and OpenGL from the AMD
+# iGPU, and QEMU exits during boot. Both APIs therefore run on the AMD iGPU: on the NVIDIA GPU
+# (driver 620.73) the renderer crashed in libnvidia-glcore within 1 to 8 browser launches in each of
+# 4 runs, while the AMD iGPU passed 48 launches and the emulator used about half the host RAM.
+EMULATOR_GPU_ENV=(VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json DRI_PRIME=0)
+EMULATOR_LAUNCHED_PID=""
+# Set when this run started the emulator with its own window.
+EMULATOR_STARTED_WINDOW=0
+# The DevTools forward remote that this run verified for the browser; cleanup removes only that mapping.
+EMULATOR_CDP_REMOTE=""
+
+PHONE_LAST_SERIAL=""
+PHONE_PORT=""
+PHONE_LAN_HOST=""
+PHONE_TAILSCALE_DNS=""
+PHONE_TAILSCALE_IP=""
+PHONE_TAILSCALE_ONLINE=""
+PHONE_ANDROID_SERIAL=""
+DISCOVERED_TAILSCALE_DNS=""
+DISCOVERED_TAILSCALE_IP=""
+DISCOVERED_TAILSCALE_ONLINE=""
+SCRCPY_CHILD_PID=""
+SCREEN_OFF_CHILD_PID=""
+TITANIUM_WAS_LAUNCHED=0
+TAILSCALE_CANDIDATES=()
+
+if ! mkdir -p "$CONFIG_DIR"; then
+	printf 'Could not create configuration directory: %s\n' "$CONFIG_DIR" >&2
+	exit 1
+fi
+
+run_bounded() {
+	local duration="$1"
+	local kill_after="$2"
+	shift 2
+	timeout --kill-after="$kill_after" "$duration" "$@"
+}
+
+usage() {
+	cat <<'EOF'
+Usage:
+  agent-android                         In a terminal, ask: phone or emulator. Otherwise mirror the phone
+  agent-android menu                    Open the stable action menu
+  agent-android [--local|--tailscale]   Mirror the phone automatically or force a connection route
+  agent-android start [--local|--tailscale|IP:PORT]
+                                      Mirror using discovery or an explicit endpoint
+  agent-android connect [--local|--tailscale|IP:PORT]
+                                      Connect without opening scrcpy
+  agent-android pair IP:PORT CODE       Pair through Android's temporary pairing endpoint
+  agent-android status                  Show discovered addresses, ADB state, and forwards
+  agent-android forget                  Clear saved endpoint data
+  agent-android emulator [start]        Open the emulator in its own window, or mirror one that runs without a window
+  agent-android emulator headless       Boot the emulator without a window, for agents
+  agent-android emulator window         Show the emulator in a window and return: boot it with its window, or mirror it
+  agent-android emulator stop           Shut the emulator down
+  agent-android emulator unlock metamask
+                                      Restart MetaMask on the emulator and unlock it
+  agent-android emulator update-browser Install the newest release of the emulator's browser, after a checksum check
+
+For agents (agent-android help has their guide); --phone after agent-android means the connected phone:
+  agent-android [--phone] COMMAND      Run an agent-browser command (open, screenshot, eval, click, close, ...) on
+                                      the agent's own tab; open and screenshot take a turn themselves
+  agent-android [--phone] turn [--wait S] [--max S] -- COMMAND
+                                      Run COMMAND while holding the device's screen (see Emulator)
+
+Audio:
+  - Sound stays on the phone. Audio is not forwarded to the computer.
+
+Address handling:
+  - An existing ADB connection is reused after its Android identity is checked.
+  - Tailscale MagicDNS and IP are refreshed for discovery and status.
+  - The LAN address is learned from the current direct Tailscale path when available.
+  - Try the saved LAN endpoint, then LAN mDNS, then Tailscale discovery.
+  - LAN mDNS finds and saves a changed IP address or ADB port.
+  - --local never falls back to Tailscale. --tailscale never falls back to LAN.
+  - Tailscale uses the saved ADB port. After it changes, connect locally or use
+    an explicit endpoint with the current port.
+  - Choose a route override or an explicit endpoint, not both.
+  - A fresh or forgotten configuration requires one explicit IP:PORT connection to pin the phone.
+
+Android shows two ports:
+  - Pairing screen: temporary port used only by `pair`.
+  - Main Wireless debugging screen: connection port used by `start` and `connect`.
+EOF
+	printf '\nEmulator:\n'
+	printf '  - Runs AVD %s as adb serial %s, with a cold boot each time.\n' "$EMULATOR_AVD_NAME" "$EMULATOR_SERIAL"
+	printf '  - start opens its own window. Closing that window shuts the emulator down; minimize it instead.\n'
+	printf '  - An emulator that runs without a window is mirrored with scrcpy at %s px.\n' "$EMULATOR_MIRROR_MAX_SIZE"
+	printf '  - Forwards %s DevTools to tcp:%s for agents. Agents first read: agent-android help\n' "$EMULATOR_CDP_LABEL" "$EMULATOR_CDP_PORT"
+	printf '  - %s opens DevTools only after its first-run screens are finished.\n' "$EMULATOR_CDP_LABEL"
+	printf '  - A windowless emulator keeps running after the scrcpy window closes. Agents leave it running; the user stops it with: agent-android emulator stop\n'
+	printf '  - A boot opens only %s. The wallets stay closed; unlock metamask types the PASSWORD= line of %s.\n' "$EMULATOR_CDP_LABEL" "$EMULATOR_WALLET_FILE"
+	printf '  - Agents share the emulator in turns. turn waits up to %s s (--wait) for the screen, exits %s when it stays busy,\n' "$EMULATOR_TURN_WAIT" "$EMULATOR_BUSY_STATUS"
+	printf '    boots the emulator when it is off, brings %s to the front, runs COMMAND for at most %s s (--max),\n' "$EMULATOR_CDP_LABEL" "$EMULATOR_TURN_MAX"
+	printf '    and puts night mode and rotation back. start, headless and unlock take the same turn; stop refuses during one.\n'
+}
+
+# Prints how an agent starts a command on target $1.
+agent_cmd() {
+	if [[ "$1" == phone ]]; then printf 'agent-android --phone'; else printf 'agent-android'; fi
+}
+
+adb_bin() {
+	local adb
+	if ! adb=$(command -v adb); then
+		printf 'adb not found in PATH. Install Arch android-tools: sudo pacman -S android-tools.\n' >&2
+		return 1
+	fi
+	printf '%s\n' "$adb"
+}
+
+scrcpy_bin() {
+	command -v scrcpy
+}
+
+load_config() {
+	if [[ -f "$CONFIG_FILE" ]]; then
+		# shellcheck disable=SC1090
+		source "$CONFIG_FILE"
+	fi
+
+	# Migrate the original one-value config in memory.
+	PHONE_LAST_SERIAL="${PHONE_LAST_SERIAL:-${PHONE_SERIAL:-}}"
+	if [[ -z "$PHONE_PORT" && "$PHONE_LAST_SERIAL" == *:* ]]; then
+		PHONE_PORT="${PHONE_LAST_SERIAL##*:}"
+	fi
+	if [[ -z "$PHONE_LAN_HOST" && "$PHONE_LAST_SERIAL" == 192.168.*:* ]]; then
+		PHONE_LAN_HOST="${PHONE_LAST_SERIAL%:*}"
+	fi
+}
+
+save_config() {
+	local temp
+	if ! temp=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX"); then
+		printf 'Could not create temporary configuration file: %s\n' "$CONFIG_FILE" >&2
+		return 1
+	fi
+
+	if [[ -f "$CONFIG_FILE" ]] &&
+		! awk '
+			/^[[:space:]]*(PHONE_LAST_SERIAL|PHONE_PORT|PHONE_LAN_HOST|PHONE_TAILSCALE_DNS|PHONE_TAILSCALE_IP|PHONE_ANDROID_SERIAL)=/ { next }
+			{ print }
+		' "$CONFIG_FILE" > "$temp"; then
+		rm -f -- "$temp"
+		printf 'Could not read existing configuration: %s\n' "$CONFIG_FILE" >&2
+		return 1
+	fi
+
+	if ! {
+		printf 'PHONE_LAST_SERIAL=%q\n' "$PHONE_LAST_SERIAL"
+		printf 'PHONE_PORT=%q\n' "$PHONE_PORT"
+		printf 'PHONE_LAN_HOST=%q\n' "$PHONE_LAN_HOST"
+		printf 'PHONE_TAILSCALE_DNS=%q\n' "$PHONE_TAILSCALE_DNS"
+		printf 'PHONE_TAILSCALE_IP=%q\n' "$PHONE_TAILSCALE_IP"
+		printf 'PHONE_ANDROID_SERIAL=%q\n' "$PHONE_ANDROID_SERIAL"
+	} >> "$temp"; then
+		rm -f -- "$temp"
+		printf 'Could not write temporary configuration file: %s\n' "$temp" >&2
+		return 1
+	fi
+
+	if ! mv -f -- "$temp" "$CONFIG_FILE"; then
+		rm -f -- "$temp"
+		printf 'Could not replace configuration file: %s\n' "$CONFIG_FILE" >&2
+		return 1
+	fi
+	return 0
+}
+
+serial_host() {
+	printf '%s\n' "${1%:*}"
+}
+
+serial_port() {
+	printf '%s\n' "${1##*:}"
+}
+
+serial_matches_route() {
+	local serial="$1" route="$2"
+	local host candidate candidate_dns candidate_ip candidate_online
+	host="$(serial_host "$serial")"
+	case "$route" in
+		auto) return 0 ;;
+		local) [[ -n "$PHONE_LAN_HOST" && "$host" == "$PHONE_LAN_HOST" ]] ;;
+		tailscale)
+			if [[ "$host" == "$PHONE_TAILSCALE_DNS" || "$host" == "$PHONE_TAILSCALE_IP" ]]; then
+				return 0
+			fi
+			for candidate in "${TAILSCALE_CANDIDATES[@]:-}"; do
+				IFS='|' read -r candidate_dns candidate_ip candidate_online <<< "$candidate"
+				[[ "$host" == "$candidate_dns" || "$host" == "$candidate_ip" ]] && return 0
+			done
+			return 1
+			;;
+	esac
+}
+
+discover_tailscale_phone() {
+	command -v tailscale >/dev/null 2>&1 || return 1
+	command -v python3 >/dev/null 2>&1 || return 1
+
+	local status_json result dns ip online count=0 first_candidate=""
+	DISCOVERED_TAILSCALE_DNS=""
+	DISCOVERED_TAILSCALE_IP=""
+	DISCOVERED_TAILSCALE_ONLINE=""
+	TAILSCALE_CANDIDATES=()
+	if ! status_json=$(PREFERRED_DNS="$PHONE_TAILSCALE_DNS" run_bounded 5s 1s tailscale status --json 2>/dev/null); then
+		return 1
+	fi
+	if ! result=$(printf '%s\n' "$status_json" | PREFERRED_DNS="$PHONE_TAILSCALE_DNS" run_bounded 3s 1s python3 -c '
+import json, os, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+preferred = os.environ.get("PREFERRED_DNS", "").rstrip(".")
+peers = [p for p in data.get("Peer", {}).values() if (p.get("OS") or "").lower() == "android"]
+if not peers:
+    raise SystemExit(1)
+peers.sort(key=lambda p: (p.get("DNSName", "").rstrip(".") != preferred, not p.get("Online", False)))
+for p in peers:
+    dns = p.get("DNSName", "").rstrip(".")
+    ip = next((x for x in p.get("TailscaleIPs", []) if ":" not in x), "")
+    print("\t".join((dns, ip, "yes" if p.get("Online") else "no")))
+'); then
+		return 1
+	fi
+
+	while IFS=$'\t' read -r dns ip online; do
+		[[ -n "$dns" || -n "$ip" ]] || continue
+		if (( count == 0 )); then
+			first_candidate="$dns|$ip|$online"
+		fi
+		TAILSCALE_CANDIDATES+=("$dns|$ip|$online")
+		count=$((count + 1))
+	done <<< "$result"
+	(( count > 0 )) || return 1
+	IFS='|' read -r DISCOVERED_TAILSCALE_DNS DISCOVERED_TAILSCALE_IP DISCOVERED_TAILSCALE_ONLINE <<< "$first_candidate"
+}
+
+discover_lan_host() {
+	command -v tailscale >/dev/null 2>&1 || return 1
+	command -v python3 >/dev/null 2>&1 || return 1
+
+	local ping_output lan tailscale_ip
+	tailscale_ip="$DISCOVERED_TAILSCALE_IP"
+	[[ -n "$tailscale_ip" ]] || tailscale_ip="$PHONE_TAILSCALE_IP"
+	[[ -n "$tailscale_ip" ]] || return 1
+	if ! ping_output=$(run_bounded 5s 1s tailscale ping --c 1 --until-direct=false "$tailscale_ip" 2>/dev/null); then
+		return 1
+	fi
+	if ! lan=$(printf '%s\n' "$ping_output" | run_bounded 3s 1s python3 -c '
+import ipaddress, re, sys
+text = sys.stdin.read()
+m = re.search(r"via ((?:\d{1,3}\.){3}\d{1,3}):\d+", text)
+if not m:
+    raise SystemExit(1)
+ip = ipaddress.ip_address(m.group(1))
+if not ip.is_private:
+    raise SystemExit(1)
+print(ip)
+'); then
+		return 1
+	fi
+
+	PHONE_LAN_HOST="$lan"
+}
+
+refresh_addresses() {
+	discover_tailscale_phone || true
+	discover_lan_host || true
+}
+
+is_connected() {
+	local serial="$1"
+	local adb devices_output
+	if ! adb=$(adb_bin); then
+		return 2
+	fi
+	if ! devices_output=$(run_bounded 5s 1s "$adb" devices 2>/dev/null); then
+		return 2
+	fi
+	awk -v serial="$serial" '$1 == serial && $2 == "device" { found = 1 } END { exit found ? 0 : 1 }' <<< "$devices_output"
+}
+
+android_serial_for() {
+	local serial="$1"
+	local adb output
+	adb=$(adb_bin) || return 1
+	if ! output=$(run_bounded 5s 1s "$adb" -s "$serial" shell getprop ro.serialno 2>/dev/null); then
+		return 1
+	fi
+	if ! output=$(printf '%s' "$output" | run_bounded 2s 1s tr -d '\r\n'); then
+		return 1
+	fi
+	printf '%s\n' "$output"
+}
+
+phone_identity_matches() {
+	local serial="$1"
+	local actual
+	if ! actual=$(android_serial_for "$serial"); then
+		return 1
+	fi
+	[[ -n "$actual" ]] || return 1
+	if [[ -n "$PHONE_ANDROID_SERIAL" && "$actual" != "$PHONE_ANDROID_SERIAL" ]]; then
+		printf 'Rejected %s: Android serial %s does not match saved phone %s.\n' "$serial" "$actual" "$PHONE_ANDROID_SERIAL" >&2
+		return 1
+	fi
+	return 0
+}
+
+connect_serial() {
+	local serial="$1"
+	local adb output host port state connect_rc=0
+	if ! adb=$(adb_bin); then
+		printf 'adb is not available.\n' >&2
+		return 1
+	fi
+	if ! run_bounded 5s 1s "$adb" start-server >/dev/null 2>&1; then
+		printf 'Could not start the ADB server.\n' >&2
+		return 1
+	fi
+
+	if is_connected "$serial"; then
+		if ! phone_identity_matches "$serial"; then
+			return 1
+		fi
+		printf '%s\n' "$serial"
+		return 0
+	else
+		state=$?
+		if (( state == 2 )); then
+			printf 'Could not inspect ADB devices before connecting to %s.\n' "$serial" >&2
+			return 1
+		fi
+	fi
+
+	host="$(serial_host "$serial")"
+	port="$(serial_port "$serial")"
+	if ! run_bounded 2s 1s bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; then
+		return 1
+	fi
+
+	if output=$(run_bounded 5s 1s "$adb" connect "$serial" 2>&1); then
+		connect_rc=0
+	else
+		connect_rc=$?
+	fi
+	if is_connected "$serial"; then
+		if ! phone_identity_matches "$serial"; then
+			if ! run_bounded 5s 1s "$adb" disconnect "$serial" >/dev/null 2>&1; then
+				printf 'Could not clean up the newly connected rejected transport %s.\n' "$serial" >&2
+			fi
+			return 1
+		fi
+		printf 'Connected: %s\n' "$serial" >&2
+		printf '%s\n' "$serial"
+		return 0
+	else
+		state=$?
+	fi
+
+	if (( state == 2 )); then
+		printf 'Could not inspect ADB devices after connecting to %s.\n' "$serial" >&2
+		return 1
+	fi
+
+	if [[ -n "$output" && "$output" != *"failed to connect"* ]]; then
+		printf '%s\n' "$output" >&2
+	fi
+	if (( connect_rc != 0 )); then
+		return 1
+	fi
+	return 1
+}
+
+adb_forward_list() {
+	local adb
+	adb=$(adb_bin) || return 1
+	run_bounded 5s 1s "$adb" forward --list
+}
+
+cdp_forward_state() {
+	local serial="$1"
+	local forwards local_socket="tcp:$CDP_FIXED_PORT"
+	if ! forwards=$(adb_forward_list); then
+		return 2
+	fi
+	if awk -v serial="$serial" -v local_socket="$local_socket" -v remote="$CDP_REMOTE_SOCKET" \
+		'$1 == serial && $2 == local_socket && $3 == remote { found = 1 } END { exit found ? 0 : 1 }' <<< "$forwards"; then
+		return 0
+	fi
+	if awk -v serial="$serial" -v local_socket="$local_socket" \
+		'$1 == serial && $2 == local_socket && $3 ~ /^localabstract:chrome_devtools_remote_/ { found = 1 } END { exit found ? 0 : 1 }' <<< "$forwards"; then
+		return 4
+	fi
+	if awk -v serial="$serial" -v local_socket="$local_socket" \
+		'$1 == serial && $2 == local_socket { found = 1 } END { exit found ? 0 : 1 }' <<< "$forwards"; then
+		return 3
+	fi
+	return 1
+}
+
+verify_cdp_endpoint() {
+	local port="$1"
+	local curl_timeout="${2:-2}"
+	local command_timeout="${3:-3}"
+	local output package
+	command -v curl >/dev/null 2>&1 || return 1
+	command -v python3 >/dev/null 2>&1 || return 1
+	if ! output=$(run_bounded "$command_timeout" 1s curl --fail --silent --show-error --connect-timeout 1 --max-time "$curl_timeout" \
+		"http://127.0.0.1:$port/json/version" 2>/dev/null); then
+		return 1
+	fi
+	if ! package=$(printf '%s\n' "$output" | run_bounded "$command_timeout" 1s python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+value = data.get("Android-Package")
+if isinstance(value, str):
+    print(value)
+else:
+    raise SystemExit(1)
+'); then
+		return 1
+	fi
+	[[ "$package" == "$CDP_PACKAGE" ]]
+}
+
+wait_for_cdp_endpoint() {
+	local port="$1"
+	local attempt
+	for attempt in {1..5}; do
+		if verify_cdp_endpoint "$port" 0.5 1s; then
+			return 0
+		fi
+		if (( attempt < 5 )); then
+			run_bounded 1s 1s sleep 0.25 >/dev/null 2>&1 || return 1
+		fi
+	done
+	return 1
+}
+
+cdp_endpoint_ready() {
+	local port="$1"
+	local wait_for_ready="$2"
+	if [[ "$wait_for_ready" == 1 ]]; then
+		wait_for_cdp_endpoint "$port"
+	else
+		verify_cdp_endpoint "$port"
+	fi
+}
+
+remove_forward_if_exact() {
+	local serial="$1"
+	local local_socket="$2"
+	local remote="$3"
+	local adb forwards
+	if ! forwards=$(adb_forward_list); then
+		return 1
+	fi
+	if ! awk -v serial="$serial" -v local_socket="$local_socket" -v remote="$remote" \
+		'$1 == serial && $2 == local_socket && $3 == remote { found = 1 } END { exit found ? 0 : 1 }' <<< "$forwards"; then
+		return 0
+	fi
+	adb=$(adb_bin) || return 1
+	run_bounded 5s 1s "$adb" -s "$serial" forward --remove "$local_socket" >/dev/null 2>&1
+}
+
+create_temporary_cdp_forward() {
+	local serial="$1"
+	local remote="$2"
+	local output port
+	local adb
+	adb=$(adb_bin) || return 1
+	if ! output=$(run_bounded 5s 1s "$adb" -s "$serial" forward --no-rebind tcp:0 "$remote" 2>&1); then
+		return 1
+	fi
+	if ! port=$(printf '%s\n' "$output" | run_bounded 1s 1s awk '
+		$1 ~ /^tcp:[1-9][0-9]*$/ { sub(/^tcp:/, "", $1); print $1; exit }
+		$1 ~ /^[1-9][0-9]*$/ { print $1; exit }
+	'); then
+		return 1
+	fi
+	if [[ "$port" =~ ^[1-9][0-9]*$ ]]; then
+		printf '%s\n' "$port"
+		return 0
+	fi
+	printf 'ADB did not return an allocated temporary CDP port.\n' >&2
+	return 1
+}
+
+remove_created_forward() {
+	local serial="$1"
+	local local_socket="$2"
+	local adb
+	adb=$(adb_bin) || return 1
+	run_bounded 5s 1s "$adb" -s "$serial" forward --remove "$local_socket" >/dev/null 2>&1
+}
+
+list_cdp_sockets() {
+	local serial="$1"
+	local adb sockets
+	command -v awk >/dev/null 2>&1 || return 1
+	adb=$(adb_bin) || return 1
+	if ! sockets=$(run_bounded 5s 1s "$adb" -s "$serial" shell cat /proc/net/unix 2>/dev/null); then
+		return 1
+	fi
+	awk '$NF ~ /^@chrome_devtools_remote(_|$)/ { sub(/^@/, "", $NF); if (!seen[$NF]++) print $NF }' <<< "$sockets"
+}
+
+discover_cdp_socket() {
+	local serial="$1"
+	local wait_for_ready="${2:-0}"
+	local sockets socket remote temp_port
+	if ! sockets=$(list_cdp_sockets "$serial"); then
+		return 1
+	fi
+	while IFS= read -r socket; do
+		[[ -n "$socket" && "$socket" != "chrome_devtools_remote" ]] || continue
+		remote="localabstract:$socket"
+		if ! temp_port=$(create_temporary_cdp_forward "$serial" "$remote"); then
+			continue
+		fi
+		if cdp_endpoint_ready "$temp_port" "$wait_for_ready"; then
+			if remove_created_forward "$serial" "tcp:$temp_port"; then
+				printf '%s\n' "$socket"
+				return 0
+			fi
+			printf 'Could not clean up temporary CDP forward tcp:%s.\n' "$temp_port" >&2
+			return 1
+		fi
+		if ! remove_created_forward "$serial" "tcp:$temp_port"; then
+			printf 'Could not clean up temporary CDP forward tcp:%s.\n' "$temp_port" >&2
+			return 1
+		fi
+	done <<< "$sockets"
+	return 1
+}
+
+ensure_cdp_forward() {
+	local serial="$1"
+	local wait_for_ready="${2:-0}"
+	local state fallback remote created_fixed=0
+	if cdp_forward_state "$serial"; then
+		state=0
+	else
+		state=$?
+	fi
+
+	case "$state" in
+		0|4)
+			if cdp_endpoint_ready "$CDP_FIXED_PORT" "$wait_for_ready"; then
+				return 0
+			fi
+			printf 'CDP tcp:%s is not a verified %s endpoint; leaving the existing forward untouched.\n' "$CDP_FIXED_PORT" "$CDP_BROWSER_LABEL" >&2
+			;;
+		3)
+			printf 'CDP tcp:%s is occupied by an unrelated ADB forward; leaving it untouched.\n' "$CDP_FIXED_PORT" >&2
+			;;
+		2)
+			printf 'Could not inspect ADB forwards; CDP status is unverified.\n' >&2
+			return 1
+		;;
+		1)
+			local adb
+			adb=$(adb_bin) || return 1
+			if run_bounded 5s 1s "$adb" -s "$serial" forward --no-rebind "tcp:$CDP_FIXED_PORT" "$CDP_REMOTE_SOCKET" >/dev/null 2>&1; then
+				created_fixed=1
+				if cdp_endpoint_ready "$CDP_FIXED_PORT" "$wait_for_ready"; then
+					return 0
+				fi
+				printf 'CDP tcp:%s did not identify %s after the forward was created.\n' "$CDP_FIXED_PORT" "$CDP_BROWSER_LABEL" >&2
+			else
+				printf 'Could not create the fixed CDP forward tcp:%s without rebinding.\n' "$CDP_FIXED_PORT" >&2
+			fi
+			;;
+	esac
+
+	if (( created_fixed )); then
+		if ! remove_forward_if_exact "$serial" "tcp:$CDP_FIXED_PORT" "$CDP_REMOTE_SOCKET"; then
+			printf 'Could not clean up the newly created CDP forward tcp:%s.\n' "$CDP_FIXED_PORT" >&2
+			return 1
+		fi
+	fi
+
+	if ! fallback=$(discover_cdp_socket "$serial" "$wait_for_ready"); then
+		printf 'No verified %s DevTools socket was found; CDP is unverified.\n' "$CDP_BROWSER_LABEL" >&2
+		return 1
+	fi
+	remote="localabstract:$fallback"
+	if [[ "$state" == 0 || "$state" == 3 || "$state" == 4 ]]; then
+		printf 'Verified %s DevTools socket %s, but fixed tcp:%s is already owned; leaving it untouched.\n' "$CDP_BROWSER_LABEL" "$remote" "$CDP_FIXED_PORT" >&2
+		return 1
+	fi
+
+	local adb
+	adb=$(adb_bin) || return 1
+	if ! run_bounded 5s 1s "$adb" -s "$serial" forward --no-rebind "tcp:$CDP_FIXED_PORT" "$remote" >/dev/null 2>&1; then
+		printf 'Could not create fixed CDP forward tcp:%s to %s without rebinding.\n' "$CDP_FIXED_PORT" "$remote" >&2
+		return 1
+	fi
+	if cdp_endpoint_ready "$CDP_FIXED_PORT" "$wait_for_ready"; then
+		return 0
+	fi
+	printf 'Fixed CDP forward tcp:%s is not a verified %s endpoint.\n' "$CDP_FIXED_PORT" "$CDP_BROWSER_LABEL" >&2
+	if ! remove_forward_if_exact "$serial" "tcp:$CDP_FIXED_PORT" "$remote"; then
+		printf 'Could not clean up the newly created CDP forward tcp:%s.\n' "$CDP_FIXED_PORT" >&2
+		return 1
+	fi
+	return 1
+}
+
+remember_serial() {
+	local serial="$1"
+	local host android_serial candidate candidate_dns candidate_ip candidate_online
+	host="$(serial_host "$serial")"
+	PHONE_LAST_SERIAL="$serial"
+	PHONE_PORT="$(serial_port "$serial")"
+
+	if [[ "$host" == 10.* || "$host" == 192.168.* || "$host" == 172.1[6-9].* || "$host" == 172.2?.* || "$host" == 172.3[01].* ]]; then
+		PHONE_LAN_HOST="$host"
+	fi
+	if ! android_serial=$(android_serial_for "$serial"); then
+		printf 'Could not read the Android serial for %s; saved identity was not updated.\n' "$serial" >&2
+		return 1
+	fi
+	if [[ -z "$android_serial" ]]; then
+		printf 'The connected device %s did not report an Android serial; refusing to save an unpinned phone.\n' "$serial" >&2
+		return 1
+	fi
+	# The transport can change after connection validation. Never replace its pin.
+	if [[ -n "$PHONE_ANDROID_SERIAL" && "$android_serial" != "$PHONE_ANDROID_SERIAL" ]]; then
+		printf 'Rejected %s: Android serial %s does not match saved phone %s; configuration was not updated.\n' "$serial" "$android_serial" "$PHONE_ANDROID_SERIAL" >&2
+		return 1
+	fi
+	for candidate in "${TAILSCALE_CANDIDATES[@]:-}"; do
+		IFS='|' read -r candidate_dns candidate_ip candidate_online <<< "$candidate"
+		if [[ ("$host" == "$candidate_dns" || "$host" == "$candidate_ip") &&
+			(-z "$PHONE_ANDROID_SERIAL" || "$android_serial" == "$PHONE_ANDROID_SERIAL") ]]; then
+			PHONE_TAILSCALE_DNS="$candidate_dns"
+			PHONE_TAILSCALE_IP="$candidate_ip"
+			PHONE_TAILSCALE_ONLINE="$candidate_online"
+			break
+		fi
+	done
+
+	PHONE_ANDROID_SERIAL="$android_serial"
+	if ! save_config; then
+		return "$CONFIG_FAILURE_STATUS"
+	fi
+
+	# Re-establish the Chromium DevTools (CDP) forward; adb clears forwards on
+	# every disconnect/reboot. External clients may attach to the fixed port manually.
+	TITANIUM_WAS_LAUNCHED=0
+	ensure_titanium "$serial"
+	if ! ensure_cdp_forward "$serial" "$TITANIUM_WAS_LAUNCHED"; then
+		printf 'CDP is unverified for %s; continuing without browser automation.\n' "$serial" >&2
+	fi
+	return 0
+}
+
+titanium_process_state() {
+	local serial="$1"
+	local adb output state
+	adb=$(adb_bin) || return 2
+	if output=$(run_bounded 5s 1s "$adb" -s "$serial" shell pidof "$CDP_PACKAGE" 2>&1); then
+		if [[ "$output" =~ ^[[:space:]]*[0-9]+([[:space:]]+[0-9]+)*[[:space:]]*$ ]]; then
+			return 0
+		fi
+		if [[ "$output" != *[!$' \t\r\n']* ]]; then
+			return 1
+		fi
+		return 2
+	else
+		state=$?
+	fi
+	if (( state == 1 )) && [[ "$output" != *[!$' \t\r\n']* ]]; then
+		return 1
+	fi
+	return 2
+}
+
+ensure_titanium() {
+	local serial="$1"
+	local adb state
+	if titanium_process_state "$serial"; then
+		return 0
+	else
+		state=$?
+	fi
+	case "$state" in
+		1)
+			adb=$(adb_bin) || return 0
+			if run_bounded 10s 1s "$adb" -s "$serial" shell am start -n "$CDP_PACKAGE/com.google.android.apps.chrome.Main" >/dev/null 2>&1; then
+				TITANIUM_WAS_LAUNCHED=1
+			else
+				printf 'Could not launch Titanium on the phone.\n' >&2
+			fi
+			;;
+		2)
+			printf 'Could not determine whether Titanium is running; leaving the browser untouched.\n' >&2
+			;;
+	esac
+	return 0
+}
+
+add_candidate() {
+	local serial="$1" route="$2"
+	local current
+	[[ -n "$serial" ]] || return 0
+	serial_matches_route "$serial" "$route" || return 0
+	for current in "${CONNECT_CANDIDATES[@]:-}"; do
+		[[ "$current" == "$serial" ]] && return 0
+	done
+	CONNECT_CANDIDATES+=("$serial")
+}
+
+saved_port_candidates() {
+	local route="$1"
+	CONNECT_CANDIDATES=()
+	[[ -n "$PHONE_PORT" ]] || return 0
+
+	if [[ -n "$PHONE_LAST_SERIAL" && "$(serial_port "$PHONE_LAST_SERIAL")" == "$PHONE_PORT" ]]; then
+		add_candidate "$PHONE_LAST_SERIAL" "$route"
+	fi
+	[[ -n "$PHONE_LAN_HOST" ]] && add_candidate "$PHONE_LAN_HOST:$PHONE_PORT" "$route"
+
+	local candidate candidate_dns candidate_ip candidate_online
+	for candidate in "${TAILSCALE_CANDIDATES[@]:-}"; do
+		IFS='|' read -r candidate_dns candidate_ip candidate_online <<< "$candidate"
+		[[ -n "$candidate_dns" ]] && add_candidate "$candidate_dns:$PHONE_PORT" "$route"
+		[[ -n "$candidate_ip" ]] && add_candidate "$candidate_ip:$PHONE_PORT" "$route"
+	done
+	[[ -n "$PHONE_TAILSCALE_DNS" ]] && add_candidate "$PHONE_TAILSCALE_DNS:$PHONE_PORT" "$route"
+	[[ -n "$PHONE_TAILSCALE_IP" ]] && add_candidate "$PHONE_TAILSCALE_IP:$PHONE_PORT" "$route"
+	return 0
+}
+
+connected_phone_serial() {
+	local route="$1"
+	local adb devices_output serial actual
+	adb=$(adb_bin) || return 2
+	if ! devices_output=$(run_bounded 5s 1s "$adb" devices 2>/dev/null); then
+		return 2
+	fi
+	if [[ -n "$PHONE_LAST_SERIAL" ]]; then
+		while read -r serial _; do
+			[[ "$serial" == "$PHONE_LAST_SERIAL" ]] || continue
+			serial_matches_route "$serial" "$route" || continue
+			if actual=$(android_serial_for "$serial") && [[ "$actual" == "$PHONE_ANDROID_SERIAL" ]]; then
+				printf '%s\n' "$serial"
+				return 0
+			fi
+		done < <(printf '%s\n' "$devices_output" | awk '$2 == "device" { print $1, $2 }')
+	fi
+	while read -r serial _; do
+		[[ -n "$serial" && "$serial" == *:* && "$serial" != "$PHONE_LAST_SERIAL" ]] || continue
+		serial_matches_route "$serial" "$route" || continue
+		if actual=$(android_serial_for "$serial") && [[ "$actual" == "$PHONE_ANDROID_SERIAL" ]]; then
+			printf '%s\n' "$serial"
+			return 0
+		fi
+	done < <(printf '%s\n' "$devices_output" | awk '$2 == "device" { print $1, $2 }')
+	return 1
+}
+
+discover_adb_mdns() {
+	command -v python3 >/dev/null 2>&1 || return 1
+	SCRCPY_MDNS_HOST="${1:-}" run_bounded 3s 1s python3 <<'PY'
+import os
+import socket
+import struct
+import time
+
+GROUP = "224.0.0.251"
+PORT = 5353
+QUERY = "_adb-tls-connect._tcp.local"
+
+def encode_name(value):
+    return b"".join(bytes([len(part)]) + part.encode() for part in value.split(".")) + b"\0"
+
+def decode_name(packet, offset):
+    labels = []
+    end = None
+    visited = set()
+    while True:
+        if offset in visited:
+            raise ValueError("DNS compression loop")
+        visited.add(offset)
+        length = packet[offset]
+        if length == 0:
+            offset += 1
+            return ".".join(labels), end or offset
+        if length & 0xC0 == 0xC0:
+            pointer = ((length & 0x3F) << 8) | packet[offset + 1]
+            end = end or offset + 2
+            offset = pointer
+            continue
+        offset += 1
+        labels.append(packet[offset:offset + length].decode(errors="replace"))
+        offset += length
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+# A one-shot query uses an ephemeral port so replies return to this socket.
+sock.bind(("", 0))
+sock.settimeout(0.35)
+query = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0) + encode_name(QUERY) + struct.pack("!HH", 12, 1)
+sock.sendto(query, (GROUP, PORT))
+# A dozing phone can answer a directed query when multicast is not delivered.
+# Keep multicast for changed/unknown IPs; only ADB identity validation trusts a result.
+known_host = os.environ["SCRCPY_MDNS_HOST"]
+if known_host:
+    sock.sendto(query, (known_host, PORT))
+
+found = set()
+deadline = time.monotonic() + 1.5
+while time.monotonic() < deadline:
+    try:
+        packet, source = sock.recvfrom(65535)
+    except socket.timeout:
+        continue
+    try:
+        _, _, questions, answers, authorities, additionals = struct.unpack_from("!HHHHHH", packet, 0)
+        offset = 12
+        for _ in range(questions):
+            _, offset = decode_name(packet, offset)
+            offset += 4
+        for _ in range(answers + authorities + additionals):
+            record_name, offset = decode_name(packet, offset)
+            record_type, _, _, data_length = struct.unpack_from("!HHIH", packet, offset)
+            offset += 10
+            data_offset = offset
+            offset += data_length
+            if record_type != 33 or "._adb-tls-connect._tcp.local" not in record_name:
+                continue
+            _, _, adb_port = struct.unpack_from("!HHH", packet, data_offset)
+            found.add((source[0], adb_port))
+    except (IndexError, struct.error, UnicodeError, ValueError):
+        continue
+for host, adb_port in sorted(found):
+    print(f"{host}\t{adb_port}")
+raise SystemExit(0 if found else 1)
+PY
+}
+
+auto_connect() {
+	local route="${1:-auto}"
+	local candidate serial tried_lan_candidate=""
+	load_config
+	if [[ -z "$PHONE_ANDROID_SERIAL" ]]; then
+		printf 'Automatic discovery is disabled until this phone is pinned. Run: agent-android connect IP:PORT\n' >&2
+		return "$BOOTSTRAP_REQUIRED_STATUS"
+	fi
+
+	# A forced tailnet route needs its peer catalog, not a LAN-address probe.
+	if [[ "$route" == tailscale ]]; then
+		discover_tailscale_phone || true
+	fi
+	# Reuse an identity-verified transport without waiting for network discovery.
+	if serial=$(connected_phone_serial "$route"); then
+		if ! remember_serial "$serial"; then
+			return "$CONFIG_FAILURE_STATUS"
+		fi
+		printf '%s\n' "$serial"
+		return 0
+	fi
+
+	if [[ "$route" != tailscale ]]; then
+		if [[ -n "$PHONE_LAN_HOST" && -n "$PHONE_PORT" ]]; then
+			tried_lan_candidate="$PHONE_LAN_HOST:$PHONE_PORT"
+			if serial=$(connect_serial "$tried_lan_candidate"); then
+				if ! remember_serial "$serial"; then
+					return "$CONFIG_FAILURE_STATUS"
+				fi
+				printf '%s\n' "$serial"
+				return 0
+			fi
+		fi
+
+		local mdns_host mdns_port
+		printf 'Looking for Android Wireless debugging on the LAN...\n' >&2
+		while IFS=$'\t' read -r mdns_host mdns_port; do
+			[[ -n "$mdns_host" && -n "$mdns_port" ]] || continue
+			candidate="$mdns_host:$mdns_port"
+			if serial=$(connect_serial "$candidate"); then
+				PHONE_LAN_HOST="$mdns_host"
+				if ! remember_serial "$serial"; then
+					return "$CONFIG_FAILURE_STATUS"
+				fi
+				printf '%s\n' "$serial"
+				return 0
+			fi
+		done < <(discover_adb_mdns "$PHONE_LAN_HOST" || true)
+		if [[ "$route" == local ]]; then
+			printf 'No matching phone found on the LAN. Enable Wireless debugging on the current Wi-Fi network.\n' >&2
+			return 1
+		fi
+		refresh_addresses
+	fi
+
+	saved_port_candidates "$route"
+	for candidate in "${CONNECT_CANDIDATES[@]:-}"; do
+		[[ "$candidate" != "$tried_lan_candidate" ]] || continue
+		[[ "$(serial_host "$candidate")" == "$PHONE_LAN_HOST" ]] || continue
+		if serial=$(connect_serial "$candidate"); then
+			if ! remember_serial "$serial"; then
+				return "$CONFIG_FAILURE_STATUS"
+			fi
+			printf '%s\n' "$serial"
+			return 0
+		fi
+	done
+
+	for candidate in "${CONNECT_CANDIDATES[@]:-}"; do
+		[[ "$candidate" != "$tried_lan_candidate" ]] || continue
+		[[ "$(serial_host "$candidate")" != "$PHONE_LAN_HOST" ]] || continue
+		if serial=$(connect_serial "$candidate"); then
+			if ! remember_serial "$serial"; then
+				return "$CONFIG_FAILURE_STATUS"
+			fi
+			printf '%s\n' "$serial"
+			return 0
+		fi
+	done
+
+	if [[ "$route" == tailscale ]]; then
+		printf 'Tailscale uses saved ADB port %s; reconnect locally to refresh it if Wireless debugging restarted.\n' "$PHONE_PORT" >&2
+	fi
+	printf 'Connection failed using route %s. Open Android Wireless debugging and copy the main-screen IP address & port.\n' "$route" >&2
+	printf 'Then run: agent-android connect IP:PORT\n' >&2
+	return 1
+}
+
+connect_explicit() {
+	local serial="$1"
+	load_config
+	refresh_addresses
+	if serial=$(connect_serial "$serial"); then
+		if ! remember_serial "$serial"; then
+			return "$CONFIG_FAILURE_STATUS"
+		fi
+		printf '%s\n' "$serial"
+		return 0
+	fi
+	printf 'Could not connect to %s. Use the main Wireless debugging endpoint, not the pairing endpoint.\n' "$serial" >&2
+	return 1
+}
+
+prompt_serial() {
+	local serial
+	printf 'Main Wireless debugging IP:PORT: ' >&2
+	read -r serial
+	[[ -n "$serial" ]] || return 1
+	printf '%s\n' "$serial"
+}
+
+resolve_hyprland_instance() {
+	local instance
+	command -v hyprctl >/dev/null 2>&1 || return 1
+	command -v jq >/dev/null 2>&1 || return 1
+
+	if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] &&
+		run_bounded 2s 1s hyprctl -i "$HYPRLAND_INSTANCE_SIGNATURE" status >/dev/null 2>&1; then
+		printf '%s\n' "$HYPRLAND_INSTANCE_SIGNATURE"
+		return 0
+	fi
+
+	local instances
+	if ! instances=$(run_bounded 3s 1s hyprctl instances -j 2>/dev/null); then
+		return 1
+	fi
+	if ! instance=$(printf '%s\n' "$instances" | run_bounded 2s 1s jq -r 'sort_by(.time) | last | .instance // empty'); then
+		return 1
+	fi
+	[[ -n "$instance" ]] || return 1
+	printf '%s\n' "$instance"
+}
+
+turn_screen_off_after_connect() {
+	local scrcpy_pid="$1"
+	local address attempt clients instance probe probe_state
+
+	if ! instance=$(resolve_hyprland_instance); then
+		printf 'Hyprland IPC is unavailable. Press Alt+O manually to turn the phone display off.\n' >&2
+		return 0
+	fi
+
+	for attempt in {1..80}; do
+		kill -0 "$scrcpy_pid" 2>/dev/null || return 0
+		if ! clients=$(run_bounded 2s 1s hyprctl -i "$instance" clients -j 2>/dev/null); then
+			printf 'Hyprland IPC became unavailable. Press Alt+O manually.\n' >&2
+			return 0
+		fi
+		if ! address=$(printf '%s\n' "$clients" | run_bounded 2s 1s jq -r --argjson pid "$scrcpy_pid" 'map(select(.pid == $pid and .class == "scrcpy")) | .[0].address // empty'); then
+			printf 'Could not inspect Hyprland clients. Press Alt+O manually.\n' >&2
+			return 0
+		fi
+		if [[ -n "$address" ]]; then
+			if ! run_bounded 2s 1s sleep 0.5; then
+				printf 'Could not wait for the scrcpy window. Press Alt+O manually.\n' >&2
+				return 0
+			fi
+			kill -0 "$scrcpy_pid" 2>/dev/null || return 0
+			# Lua config manager (hyprland.lua) parses dispatch args as Lua; legacy
+			# (.conf) needs the legacy dispatcher name. Detect once per attempt.
+			if probe=$(run_bounded 2s 1s hyprctl -i "$instance" eval 'return 1' 2>&1); then
+				probe_state=0
+			else
+				probe_state=$?
+			fi
+			if (( probe_state != 0 )) && [[ $probe != *"only supported with the lua config manager"* ]]; then
+				printf 'Could not determine the Hyprland dispatcher. Press Alt+O manually.\n' >&2
+				return 0
+			fi
+			if [[ $probe == *"only supported with the lua config manager"* ]]; then
+				if ! run_bounded 2s 1s hyprctl -i "$instance" dispatch sendshortcut "ALT, o, address:$address" >/dev/null 2>&1; then
+					printf 'Could not send scrcpy screen-off shortcut. Press Alt+O manually.\n' >&2
+				fi
+			elif ! run_bounded 2s 1s hyprctl -i "$instance" dispatch "hl.dsp.send_shortcut({ mods = \"ALT\", key = \"o\", window = \"address:$address\" })" >/dev/null 2>&1; then
+				printf 'Could not send scrcpy screen-off shortcut. Press Alt+O manually.\n' >&2
+			fi
+			return 0
+		fi
+		if ! run_bounded 1s 1s sleep 0.1; then
+			printf 'Could not wait for the scrcpy window. Press Alt+O manually.\n' >&2
+			return 0
+		fi
+	done
+
+	printf 'Could not find the scrcpy window. Press Alt+O manually.\n' >&2
+}
+
+terminate_managed_child() {
+	local pid="$1"
+	local attempt group_alive leader_alive
+	[[ "$pid" =~ ^[0-9]+$ ]] || return 0
+
+	group_alive=0
+	leader_alive=0
+	kill -0 -- "-$pid" >/dev/null 2>&1 && group_alive=1
+	kill -0 "$pid" >/dev/null 2>&1 && leader_alive=1
+	(( group_alive || leader_alive )) || return 0
+
+	(( group_alive )) && kill -TERM -- "-$pid" >/dev/null 2>&1 || true
+	(( leader_alive )) && kill -TERM "$pid" >/dev/null 2>&1 || true
+	for attempt in {1..10}; do
+		group_alive=0
+		leader_alive=0
+		kill -0 -- "-$pid" >/dev/null 2>&1 && group_alive=1
+		kill -0 "$pid" >/dev/null 2>&1 && leader_alive=1
+		(( group_alive || leader_alive )) || break
+		run_bounded 1s 1s sleep 0.1 >/dev/null 2>&1 || true
+	done
+
+	(( group_alive )) && kill -KILL -- "-$pid" >/dev/null 2>&1 || true
+	(( leader_alive )) && kill -KILL "$pid" >/dev/null 2>&1 || true
+	wait "$pid" 2>/dev/null || true
+}
+
+stop_scrcpy_children() {
+	terminate_managed_child "$SCREEN_OFF_CHILD_PID"
+	terminate_managed_child "$SCRCPY_CHILD_PID"
+	SCREEN_OFF_CHILD_PID=""
+	SCRCPY_CHILD_PID=""
+}
+
+handle_scrcpy_signal() {
+	local signal="$1"
+	local exit_code=130
+	[[ "$signal" == "TERM" ]] && exit_code=143
+	trap - INT TERM
+	stop_scrcpy_children
+	trap - EXIT
+	exit "$exit_code"
+}
+
+# target is phone or emulator. The emulator window gets its own title and no phone screen-off step.
+# Sets SCRCPY_ENV_ARGS to the environment that scrcpy needs: adb at $1, the server and the icons.
+scrcpy_env_args() {
+	SCRCPY_ENV_ARGS=("ADB=$1")
+	if [[ -f "$DEFAULT_SCRCPY_SERVER_PATH" ]]; then
+		SCRCPY_ENV_ARGS+=("SCRCPY_SERVER_PATH=$DEFAULT_SCRCPY_SERVER_PATH")
+	fi
+	if [[ -v SCRCPY_ICON_DIR ]]; then
+		SCRCPY_ENV_ARGS+=("SCRCPY_ICON_DIR=$SCRCPY_ICON_DIR")
+	elif [[ -f "$DEFAULT_SCRCPY_ICON_DIR/scrcpy.png" ]]; then
+		SCRCPY_ENV_ARGS+=("SCRCPY_ICON_DIR=$DEFAULT_SCRCPY_ICON_DIR")
+	fi
+}
+
+run_scrcpy() {
+	local serial="$1"
+	local target="${2:-phone}"
+	local adb scrcpy rc script_path
+	local -a env_args
+	# Default scrcpy audio forwarding silences the phone's speakers.
+	local args=(--serial "$serial" --no-audio --stay-awake --keep-active --disable-screensaver)
+	if [[ "$target" == emulator ]]; then
+		args+=("${EMULATOR_MIRROR_ARGS[@]}")
+	fi
+	if ! adb=$(adb_bin); then
+		printf 'adb is not available.\n' >&2
+		return 1
+	fi
+	if ! scrcpy=$(scrcpy_bin); then
+		printf 'scrcpy is not available.\n' >&2
+		return 1
+	fi
+	if ! command -v setsid >/dev/null 2>&1 || ! command -v env >/dev/null 2>&1; then
+		printf 'setsid and env are required to manage scrcpy children safely.\n' >&2
+		return 1
+	fi
+
+	scrcpy_env_args "$adb"
+	env_args=("${SCRCPY_ENV_ARGS[@]}")
+
+	# Install traps before either managed process is spawned. Each setsid child
+	# owns a private process group, so cleanup cannot signal unrelated processes.
+	trap 'stop_scrcpy_children' EXIT
+	trap 'handle_scrcpy_signal INT' INT
+	trap 'handle_scrcpy_signal TERM' TERM
+
+	script_path="$0"
+	setsid --wait env "${env_args[@]}" "$scrcpy" "${args[@]}" &
+	SCRCPY_CHILD_PID=$!
+	if [[ "$target" == phone ]]; then
+		setsid --wait "$script_path" __screen-off-helper "$SCRCPY_CHILD_PID" &
+		SCREEN_OFF_CHILD_PID=$!
+
+		wait "$SCREEN_OFF_CHILD_PID" 2>/dev/null || true
+		terminate_managed_child "$SCREEN_OFF_CHILD_PID"
+		SCREEN_OFF_CHILD_PID=""
+	fi
+
+	if wait "$SCRCPY_CHILD_PID"; then
+		rc=0
+	else
+		rc=$?
+	fi
+	# The group can still own descendants after its leader exits.
+	terminate_managed_child "$SCRCPY_CHILD_PID"
+	SCRCPY_CHILD_PID=""
+	trap - INT TERM EXIT
+	return "$rc"
+}
+
+resolve_serial() {
+	local explicit="${1:-}" route="${2:-auto}"
+	if [[ -n "$explicit" ]]; then
+		connect_explicit "$explicit"
+	else
+		auto_connect "$route"
+	fi
+}
+
+cmd_start() {
+	local explicit="${1:-}" route="${2:-auto}"
+	local serial rc resolve_rc attempt=0 started_at
+
+	while true; do
+		if (( attempt > 0 )); then
+			printf 'Reconnect attempt %d/%d in %d seconds.\n' "$attempt" "$DEFAULT_RECONNECT_ATTEMPTS" "$DEFAULT_RECONNECT_DELAY" >&2
+			if ! run_bounded "${DEFAULT_RECONNECT_DELAY}s" 1s sleep "$DEFAULT_RECONNECT_DELAY"; then
+				printf 'Reconnect delay was interrupted; continuing immediately.\n' >&2
+			fi
+		fi
+
+		if serial="$(resolve_serial "$explicit" "$route")"; then
+			explicit=""
+			started_at=$SECONDS
+			if run_scrcpy "$serial"; then
+				return 0
+			else
+				rc=$?
+			fi
+
+			if (( rc != 2 )); then
+				return "$rc"
+			fi
+
+			if (( SECONDS - started_at >= 30 )); then
+				attempt=0
+			fi
+			printf 'Phone disconnected. Reconnecting wireless ADB...\n' >&2
+		else
+			resolve_rc=$?
+			if (( resolve_rc == CONFIG_FAILURE_STATUS || resolve_rc == BOOTSTRAP_REQUIRED_STATUS )); then
+				return "$resolve_rc"
+			fi
+			if [[ -n "$explicit" ]]; then
+				return 1
+			fi
+		fi
+
+		attempt=$((attempt + 1))
+		if (( attempt > DEFAULT_RECONNECT_ATTEMPTS )); then
+			printf 'Reconnect window expired. Open Android Wireless debugging, then run agent-android again.\n' >&2
+			return 2
+		fi
+	done
+}
+
+cmd_connect() {
+	local serial
+	serial="$(resolve_serial "${1:-}" "${2:-auto}")"
+	printf 'Ready: %s\n' "$serial"
+}
+
+cmd_pair() {
+	local endpoint="${1:-}"
+	local code="${2:-}"
+	local adb
+	adb=$(adb_bin) || return 1
+	if [[ -z "$endpoint" ]]; then
+		printf 'Temporary pairing IP:PORT: '
+		read -r endpoint
+	fi
+	if [[ -z "$code" ]]; then
+		printf 'Six-digit pairing code: '
+		read -r code
+	fi
+	if ! run_bounded 30s 1s "$adb" pair "$endpoint" "$code"; then
+		return 1
+	fi
+	printf 'Paired. Return to the main Wireless debugging screen, then run: agent-android connect IP:PORT\n'
+}
+
+print_value() {
+	local label="$1"
+	local value="$2"
+	printf '  %-12s %s\n' "$label" "${value:-unavailable}"
+}
+
+cmd_status() {
+	local adb devices_output forwards
+	load_config
+	printf 'Saved phone addresses\n'
+	print_value 'LAN' "$PHONE_LAN_HOST"
+	print_value 'Tailscale' "$PHONE_TAILSCALE_DNS"
+	print_value 'TS IP' "$PHONE_TAILSCALE_IP"
+	print_value 'Android ID' "$PHONE_ANDROID_SERIAL"
+	print_value 'ADB port' "$PHONE_PORT"
+	print_value 'Last serial' "$PHONE_LAST_SERIAL"
+
+	# Discovery does not verify Android identity. Keep its results separate.
+	PHONE_LAN_HOST=""
+	refresh_addresses
+	printf '\nUnverified network discovery\n'
+	print_value 'LAN' "$PHONE_LAN_HOST"
+	print_value 'Tailscale' "$DISCOVERED_TAILSCALE_DNS"
+	print_value 'TS IP' "$DISCOVERED_TAILSCALE_IP"
+	print_value 'TS online' "$DISCOVERED_TAILSCALE_ONLINE"
+	printf '\nADB devices\n'
+	adb=$(adb_bin) || return 1
+	if ! devices_output=$(run_bounded 5s 1s "$adb" devices -l); then
+		printf 'Could not inspect ADB devices.\n' >&2
+		return 1
+	fi
+	printf '%s\n' "$devices_output"
+	printf '\nADB forwards\n'
+	if forwards=$(adb_forward_list); then
+		printf '%s\n' "$forwards"
+	else
+		printf 'Could not inspect ADB forwards.\n' >&2
+		return 1
+	fi
+}
+
+cmd_forget() {
+	rm -f "$CONFIG_FILE"
+	printf 'Saved phone state cleared.\n'
+}
+
+emulator_bin() {
+	local sdk
+	for sdk in "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}" "$DEFAULT_ANDROID_SDK"; do
+		[[ -n "$sdk" && -x "$sdk/emulator/emulator" ]] || continue
+		printf '%s\n' "$sdk/emulator/emulator"
+		return 0
+	done
+	return 1
+}
+
+# An exited child stays a zombie until it is reaped, and kill -0 still succeeds for a zombie.
+process_alive() {
+	local state
+	state=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
+	state="${state//[[:space:]]/}"
+	[[ -n "$state" && "$state" != Z* ]]
+}
+
+# Returns 0 when ADB lists the emulator serial, 1 when it does not, and 2 when ADB cannot be inspected.
+emulator_listed() {
+	local adb devices_output
+	adb=$(adb_bin) || return 2
+	if ! devices_output=$(run_bounded 5s 1s "$adb" devices 2>/dev/null); then
+		return 2
+	fi
+	awk -v serial="$EMULATOR_SERIAL" '$1 == serial { found = 1 } END { exit found ? 0 : 1 }' <<< "$devices_output"
+}
+
+# Prints absent, running, or other:<AVD name> for the emulator serial.
+emulator_state() {
+	local adb name listed=0
+	emulator_listed || listed=$?
+	case "$listed" in
+		1) printf 'absent\n'; return 0 ;;
+		2) return 1 ;;
+	esac
+	adb=$(adb_bin) || return 1
+	if ! name=$(run_bounded 5s 1s "$adb" -s "$EMULATOR_SERIAL" emu avd name 2>/dev/null); then
+		return 1
+	fi
+	name="${name%%$'\n'*}"
+	name="${name//$'\r'/}"
+	if [[ "$name" == "$EMULATOR_AVD_NAME" ]]; then
+		printf 'running\n'
+	else
+		printf 'other:%s\n' "$name"
+	fi
+}
+
+# mode is window or headless.
+launch_emulator() {
+	local mode="$1"
+	local emulator state_dir
+	local -a args=("${EMULATOR_ARGS[@]}") env_vars=("${EMULATOR_GPU_ENV[@]}")
+	if [[ "$mode" == headless ]]; then
+		args+=(-no-window)
+	else
+		env_vars+=("${EMULATOR_WINDOW_ENV[@]}")
+	fi
+	if ! emulator=$(emulator_bin); then
+		printf 'Android Emulator not found under ANDROID_SDK_ROOT, ANDROID_HOME or %s. Install it with: sdkmanager emulator\n' "$DEFAULT_ANDROID_SDK" >&2
+		return 1
+	fi
+	state_dir="$(dirname "$EMULATOR_LOG_FILE")"
+	if ! mkdir -p "$state_dir"; then
+		printf 'Could not create the emulator state directory %s.\n' "$state_dir" >&2
+		return 1
+	fi
+	if [[ "$mode" == headless ]]; then
+		printf 'Starting emulator %s without a window (log: %s).\n' "$EMULATOR_AVD_NAME" "$EMULATOR_LOG_FILE" >&2
+	else
+		printf 'Starting emulator %s with its window (log: %s).\n' "$EMULATOR_AVD_NAME" "$EMULATOR_LOG_FILE" >&2
+	fi
+	# A private session keeps the emulator running after this script, its scrcpy window and its
+	# terminal exit. Background jobs of this non-interactive script never lead a process group, so
+	# exec setsid keeps the subshell's PID and $! is the emulator's own PID.
+	# Started from a working directory on a small tmpfs such as /tmp, QEMU exits during boot, so the
+	# emulator always starts in the state directory on disk.
+	# The emulator outlives this script, so it must not inherit the lock's descriptor.
+	( [[ -z "$EMULATOR_LOCK_FD" ]] || exec {EMULATOR_LOCK_FD}>&-; cd "$state_dir" && exec setsid env "${env_vars[@]}" "$emulator" "${args[@]}" ) < /dev/null > "$EMULATOR_LOG_FILE" 2>&1 &
+	EMULATOR_LAUNCHED_PID=$!
+}
+
+# Returns 0, after printing the log tail, when the emulator that this run launched has exited.
+launched_emulator_exited() {
+	[[ -n "$EMULATOR_LAUNCHED_PID" ]] || return 1
+	if process_alive "$EMULATOR_LAUNCHED_PID"; then
+		return 1
+	fi
+	printf 'The emulator exited during boot. Last lines of %s:\n' "$EMULATOR_LOG_FILE" >&2
+	if ! tail -n 20 "$EMULATOR_LOG_FILE" >&2; then
+		printf 'Could not read %s.\n' "$EMULATOR_LOG_FILE" >&2
+	fi
+	return 0
+}
+
+wait_for_emulator_boot() {
+	local adb attempt booted
+	adb=$(adb_bin) || return 1
+	printf 'Waiting for emulator %s to finish booting...\n' "$EMULATOR_AVD_NAME" >&2
+	for (( attempt = 1; attempt <= EMULATOR_BOOT_ATTEMPTS; attempt++ )); do
+		if launched_emulator_exited; then
+			return 1
+		fi
+		if booted=$(run_bounded 5s 1s "$adb" -s "$EMULATOR_SERIAL" shell getprop sys.boot_completed 2>/dev/null) &&
+			[[ "${booted//[[:space:]]/}" == 1 ]]; then
+			# A launch that lost the console port dies while another instance answers on the serial.
+			if launched_emulator_exited; then
+				return 1
+			fi
+			return 0
+		fi
+		run_bounded 5s 1s sleep "$EMULATOR_BOOT_POLL_SECONDS" >/dev/null 2>&1 || true
+	done
+	printf 'Emulator %s did not finish booting in time. Log: %s\n' "$EMULATOR_AVD_NAME" "$EMULATOR_LOG_FILE" >&2
+	return 1
+}
+
+# Reuses the phone's DevTools forwarding with the emulator's browser, port and label.
+# Right after boot Android can refuse to start the browser until its package is ready, and the browser
+# opens its DevTools socket only after its first-run screens, so the launch is retried for a short time.
+ensure_emulator_devtools() {
+	local serial="$1"
+	local CDP_FIXED_PORT="$EMULATOR_CDP_PORT" CDP_PACKAGE="$EMULATOR_CDP_PACKAGE" CDP_BROWSER_LABEL="$EMULATOR_CDP_LABEL"
+	local adb attempt sockets state browser_ran=0 fronted=0
+	adb=$(adb_bin) || return 1
+	for (( attempt = 1; attempt <= EMULATOR_DEVTOOLS_ATTEMPTS; attempt++ )); do
+		if sockets=$(list_cdp_sockets "$serial") && [[ -n "$sockets" ]]; then
+			if ! ensure_cdp_forward "$serial" 1; then
+				# Android freezes a browser left in the background, and a frozen browser keeps its socket
+				# but answers nothing. Bringing it to the front thaws it; try that once.
+				if (( fronted )); then
+					return 1
+				fi
+				fronted=1
+				run_bounded 10s 1s "$adb" -s "$serial" shell am start -n "$CDP_PACKAGE/$EMULATOR_CDP_ACTIVITY" >/dev/null 2>&1 || true
+				run_bounded 4s 1s sleep 2 >/dev/null 2>&1 || true
+				continue
+			fi
+			if ! EMULATOR_CDP_REMOTE=$(emulator_cdp_remote); then
+				printf 'Could not record the DevTools forward on tcp:%s; it will not be removed automatically.\n' "$CDP_FIXED_PORT" >&2
+				EMULATOR_CDP_REMOTE=""
+			fi
+			printf '%s DevTools for agents on tcp:%s. Agents first read: agent-android help\n' "$CDP_BROWSER_LABEL" "$CDP_FIXED_PORT" >&2
+			return 0
+		fi
+		if titanium_process_state "$serial"; then
+			browser_ran=1
+		else
+			state=$?
+			if (( state == 1 )); then
+				# A refused launch is retried on the next pass; the summary below reports a lasting failure.
+				run_bounded 10s 1s "$adb" -s "$serial" shell am start -n "$CDP_PACKAGE/$EMULATOR_CDP_ACTIVITY" >/dev/null 2>&1 || true
+			fi
+		fi
+		run_bounded 2s 1s sleep 1 >/dev/null 2>&1 || true
+	done
+	if (( browser_ran )); then
+		printf '%s DevTools is not available yet. When %s shows its first-run screens, the user finishes them in the emulator window (agent-android emulator window). An agent stops here and reports this line.\n' "$CDP_BROWSER_LABEL" "$CDP_BROWSER_LABEL" >&2
+	else
+		printf '%s did not start on the emulator.\n' "$CDP_BROWSER_LABEL" >&2
+	fi
+	return 1
+}
+
+# Another AVD can hold the serial when this launch loses the console port, so the start path checks
+# the AVD before it hands the browser to agents and again before it mirrors.
+require_daily_emulator() {
+	local state
+	if ! state=$(emulator_state); then
+		printf 'Could not inspect %s through ADB.\n' "$EMULATOR_SERIAL" >&2
+		return 1
+	fi
+	case "$state" in
+		running) return 0 ;;
+		absent) printf '%s is no longer listed by ADB.\n' "$EMULATOR_SERIAL" >&2 ;;
+		*) printf '%s runs AVD %s, not %s. Stop it first.\n' "$EMULATOR_SERIAL" "${state#other:}" "$EMULATOR_AVD_NAME" >&2 ;;
+	esac
+	return 1
+}
+
+# Prints the remote socket that the emulator's DevTools port forwards to, or nothing.
+emulator_cdp_remote() {
+	local forwards
+	forwards=$(adb_forward_list) || return 1
+	awk -v serial="$EMULATOR_SERIAL" -v local_socket="tcp:$EMULATOR_CDP_PORT" \
+		'$1 == serial && $2 == local_socket { print $3; exit }' <<< "$forwards"
+}
+
+# Removes only the DevTools mapping that this run verified; another forward on the port survives.
+remove_emulator_cdp_forward() {
+	[[ -n "$EMULATOR_CDP_REMOTE" ]] || return 0
+	remove_forward_if_exact "$EMULATOR_SERIAL" "tcp:$EMULATOR_CDP_PORT" "$EMULATOR_CDP_REMOTE"
+}
+
+# Stays on the active workspace when it is empty, or else switches to the next empty numbered workspace
+# after it, so the emulator's windows open together there. A window rule cannot do this: the device window
+# and its toolbar open with the same class and title, and "emptyn" for each window splits them.
+focus_next_empty_workspace() {
+	local instance workspaces active target probe probe_state reply
+	instance=$(resolve_hyprland_instance) || return 1
+	if ! workspaces=$(run_bounded 2s 1s hyprctl -i "$instance" workspaces -j 2>/dev/null) ||
+		! active=$(run_bounded 2s 1s hyprctl -i "$instance" activeworkspace -j 2>/dev/null); then
+		return 1
+	fi
+	# The active workspace's own reply decides whether it is empty; the list may be older. A named
+	# workspace has a negative id and counts too.
+	if jq -e '.windows == 0' <<< "$active" >/dev/null 2>&1; then
+		return 0
+	fi
+	if ! target=$(jq -n --argjson workspaces "$workspaces" --argjson active "$active" '
+		[$workspaces[] | select(.windows > 0) | .id] as $used
+		| first(range([$active.id, 0] | max + 1; infinite) | select(. as $n | $used | index($n) | not))' 2>/dev/null) ||
+		[[ ! "$target" =~ ^[1-9][0-9]*$ ]]; then
+		return 1
+	fi
+	# Lua config manager (hyprland.lua) parses dispatch args as Lua; legacy (.conf) needs the legacy
+	# dispatcher name. hyprctl exits 0 when it refuses eval or rejects a dispatcher, so the reply decides.
+	if probe=$(run_bounded 2s 1s hyprctl -i "$instance" eval 'return 1' 2>&1); then
+		probe_state=0
+	else
+		probe_state=$?
+	fi
+	if [[ $probe == *"only supported with the lua config manager"* ]]; then
+		reply=$(run_bounded 2s 1s hyprctl -i "$instance" dispatch workspace "$target" 2>&1) || return 1
+	elif (( probe_state == 0 )); then
+		reply=$(run_bounded 2s 1s hyprctl -i "$instance" dispatch "hl.dsp.focus({ workspace = $target })" 2>&1) || return 1
+	else
+		return 1
+	fi
+	[[ "$reply" == ok ]]
+}
+
+# Returns 0 when a process runs this AVD with its own window, so a scrcpy mirror would only duplicate it.
+emulator_window_open() {
+	local processes
+	if ! processes=$(ps -ww -eo args= 2>/dev/null); then
+		return 1
+	fi
+	awk -v avd="-avd $EMULATOR_AVD_NAME" -v port="-port $EMULATOR_CONSOLE_PORT" '
+		{ line = " " $0 " " }
+		index(line, " " avd " ") && index(line, " " port " ") && !index(line, " -no-window ") { found = 1 }
+		END { exit found ? 0 : 1 }' <<< "$processes"
+}
+
+# Boots the emulator in mode window or headless unless it already runs, prepares the browser DevTools for
+# agents. The wallets stay closed; agent-android emulator unlock metamask opens MetaMask.
+# EMULATOR_STARTED_WINDOW tells whether this run opened the emulator window.
+prepare_emulator() {
+	local mode="$1"
+	local state
+	EMULATOR_STARTED_WINDOW=0
+	if ! state=$(emulator_state); then
+		printf 'Could not inspect %s through ADB.\n' "$EMULATOR_SERIAL" >&2
+		return 1
+	fi
+	case "$state" in
+		other:*)
+			printf '%s runs AVD %s, not %s. Stop it first.\n' "$EMULATOR_SERIAL" "${state#other:}" "$EMULATOR_AVD_NAME" >&2
+			return 1
+			;;
+		absent)
+			if [[ "$mode" == window ]] && ! focus_next_empty_workspace; then
+				printf 'Could not switch to an empty Hyprland workspace; the emulator window opens on the current workspace.\n' >&2
+			fi
+			launch_emulator "$mode" || return 1
+			if [[ "$mode" == window ]]; then
+				EMULATOR_STARTED_WINDOW=1
+			fi
+			;;
+	esac
+	wait_for_emulator_boot || return 1
+	require_daily_emulator || return 1
+	if ! ensure_emulator_devtools "$EMULATOR_SERIAL"; then
+		printf 'Continuing without browser automation on the emulator.\n' >&2
+	fi
+	if ! require_daily_emulator; then
+		# Agents must not reach another AVD's browser through this forward.
+		if ! remove_emulator_cdp_forward; then
+			printf 'Could not remove the DevTools forward tcp:%s. Remove it with: adb forward --remove tcp:%s\n' "$EMULATOR_CDP_PORT" "$EMULATOR_CDP_PORT" >&2
+		fi
+		return 1
+	fi
+}
+
+# Prints the emulator's current UI tree as XML. uiautomator fails while a screen animates, so callers retry.
+emulator_ui_xml() {
+	local adb xml
+	adb=$(adb_bin) || return 1
+	xml=$(run_bounded 15s 1s "$adb" -s "$EMULATOR_SERIAL" exec-out uiautomator dump /dev/tty 2>/dev/null) || return 1
+	[[ "$xml" == *"<hierarchy"* ]] || return 1
+	printf '%s\n' "$xml"
+}
+
+# Prints "x y", the center of the node with resource id $2 in the UI XML $1, or fails when it is absent.
+ui_node_center() {
+	local xml="$1" id="$2" bounds
+	bounds=$(grep -oE "resource-id=\"$id\"[^>]*bounds=\"\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]\"" <<< "$xml" |
+		grep -oE '[0-9]+' | tail -4 | tr '\n' ' ') || return 1
+	[[ -n "$bounds" ]] || return 1
+	awk '{ printf "%d %d\n", ($1 + $3) / 2, ($2 + $4) / 2 }' <<< "$bounds"
+}
+
+
+release_emulator_lock() {
+	[[ -n "$EMULATOR_LOCK_FD" ]] || return 0
+	exec {EMULATOR_LOCK_FD}>&-
+	EMULATOR_LOCK_FD=""
+}
+
+report_busy() {
+	printf 'Another agent holds the %s. Run the same command again.\n' "$TURN_TARGET" >&2
+}
+
+# Restarts MetaMask and types its password, inside a turn unless the caller holds one.
+cmd_emulator_unlock() {
+	local took=0 rc
+	if [[ -z "$EMULATOR_LOCK_FD" ]]; then
+		if take_emulator_lock "$EMULATOR_TURN_WAIT"; then
+			took=1
+		else
+			rc=$?
+			(( rc == EMULATOR_BUSY_STATUS )) && report_busy
+			return "$rc"
+		fi
+	fi
+	if unlock_metamask; then rc=0; else rc=$?; fi
+	(( took )) && release_emulator_lock
+	return "$rc"
+}
+
+
+# Runs prepare_emulator in mode $1 under the emulator lock, so two callers never boot it twice.
+prepare_emulator_locked() {
+	local rc
+	if take_emulator_lock "$EMULATOR_START_LOCK_WAIT"; then
+		:
+	else
+		rc=$?
+		(( rc == EMULATOR_BUSY_STATUS )) && report_busy
+		return "$rc"
+	fi
+	if prepare_emulator "$1"; then rc=0; else rc=$?; fi
+	release_emulator_lock
+	return "$rc"
+}
+
+
+
+
+
+
+
+# Takes the emulator lock, waiting up to $1 seconds (0: no wait). Returns EMULATOR_BUSY_STATUS when
+# another holder keeps it. A caller that already holds it (a turn body included) gets it again at once.
+take_emulator_lock() {
+	local wait="$1" adb rc
+	local -a timing=(-n)
+	[[ -z "$EMULATOR_LOCK_FD" ]] || return 0
+	if ! mkdir -p "$(dirname "$EMULATOR_LOCK_FILE")"; then
+		printf 'Could not create the folder of the emulator lock %s.\n' "$EMULATOR_LOCK_FILE" >&2
+		return 1
+	fi
+	# adb forks its server on first use; a server forked under the lock would keep the lock open forever.
+	adb=$(adb_bin) || return 1
+	run_bounded 15s 1s "$adb" start-server >/dev/null 2>&1 || true
+	if ! exec {EMULATOR_LOCK_FD}>>"$EMULATOR_LOCK_FILE"; then
+		printf 'Could not open the emulator lock %s.\n' "$EMULATOR_LOCK_FILE" >&2
+		EMULATOR_LOCK_FD=""
+		return 1
+	fi
+	(( wait > 0 )) && timing=(-w "$wait")
+	if flock -x -E "$EMULATOR_BUSY_STATUS" "${timing[@]}" "$EMULATOR_LOCK_FD"; then
+		return 0
+	else
+		rc=$?
+	fi
+	exec {EMULATOR_LOCK_FD}>&-
+	EMULATOR_LOCK_FD=""
+	if (( rc != EMULATOR_BUSY_STATUS )); then
+		printf 'Could not lock %s (flock exit %s).\n' "$EMULATOR_LOCK_FILE" "$rc" >&2
+		return 1
+	fi
+	return "$rc"
+}
+
+
+# Prints the system night mode and the two rotation settings of the turn target, the device state that agents change.
+# An absent setting prints as null.
+turn_device_state() {
+	local adb night auto user
+	adb=$(adb_bin) || return 1
+	night=$(run_bounded 5s 1s "$adb" -s "$TURN_SERIAL" shell cmd uimode night 2>/dev/null) || return 1
+	night="${night##* }"
+	night="${night//[[:space:]]/}"
+	[[ "$night" =~ ^(yes|no|auto|custom_schedule|custom_bedtime)$ ]] || return 1
+	auto=$(run_bounded 5s 1s "$adb" -s "$TURN_SERIAL" shell settings get system accelerometer_rotation 2>/dev/null) || return 1
+	user=$(run_bounded 5s 1s "$adb" -s "$TURN_SERIAL" shell settings get system user_rotation 2>/dev/null) || return 1
+	printf '%s %s %s\n' "$night" "${auto//[[:space:]]/}" "${user//[[:space:]]/}"
+}
+
+# Puts one system setting back: deletes it when it was absent (null).
+restore_turn_setting() {
+	local adb="$1" key="$2" value="$3"
+	if [[ "$value" == null ]]; then
+		run_bounded 5s 1s "$adb" -s "$TURN_SERIAL" shell settings delete system "$key" >/dev/null 2>&1
+	else
+		run_bounded 5s 1s "$adb" -s "$TURN_SERIAL" shell settings put system "$key" "$value" >/dev/null 2>&1
+	fi
+}
+
+# Puts back the state that turn_device_state printed; tries each part and names the parts that failed.
+restore_turn_device_state() {
+	local saved="$1" adb night auto user actual
+	local -a failed=()
+	read -r night auto user <<< "$saved"
+	adb=$(adb_bin) || return 1
+	# The phone's adb address can pass to another device while a turn runs: never write one phone's
+	# settings to another. The caller keeps the saved state when this fails.
+	if [[ "$TURN_TARGET" == phone ]] && { ! actual=$(android_serial_for "$TURN_SERIAL") || [[ "$actual" != "$PHONE_ANDROID_SERIAL" ]]; }; then
+		printf 'The phone of this turn is no longer connected; its night mode and rotation were not put back (saved: %s).\n' "$saved" >&2
+		return 1
+	fi
+	run_bounded 5s 1s "$adb" -s "$TURN_SERIAL" shell cmd uimode night "$night" >/dev/null 2>&1 || failed+=(night-mode)
+	restore_turn_setting "$adb" accelerometer_rotation "$auto" || failed+=(accelerometer_rotation)
+	restore_turn_setting "$adb" user_rotation "$user" || failed+=(user_rotation)
+	if (( ${#failed[@]} > 0 )); then
+		printf 'Could not restore %s on the %s (saved: %s).\n' "${failed[*]}" "$TURN_TARGET" "$saved" >&2
+		return 1
+	fi
+}
+
+
+
+
+# Prints the number of this shell's descriptor that holds the turn lock file open, or fails.
+lock_fd_number() {
+	local fd
+	for fd in /proc/$$/fd/*; do
+		if [[ "$(readlink "$fd" 2>/dev/null)" == "$TURN_LOCK_FILE" ]]; then
+			printf '%s\n' "${fd##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Runs one command while it holds the screen of the turn target. flock holds the lock on a descriptor that the
+# turn body inherits, so the lock lasts until both have ended, also when one of them is killed.
+cmd_turn() {
+	local wait="$EMULATOR_TURN_WAIT" max="$EMULATOR_TURN_MAX" rc marker adb
+	local -a self=("$0")
+	[[ "$TURN_TARGET" == phone ]] && self+=(--phone)
+	while (( $# > 0 )); do
+		case "$1" in
+			--wait|--max)
+				if [[ ! "${2:-}" =~ ^[0-9]{1,6}$ ]]; then
+					printf '%s needs a whole number of seconds (0 to 999999), got: %s\n' "$1" "${2:-nothing}" >&2
+					return 2
+				fi
+				if [[ "$1" == --wait ]]; then wait=$(( 10#$2 )); else max=$(( 10#$2 )); fi
+				shift 2
+				;;
+			--) shift; break ;;
+			*)
+				printf 'Unknown turn option: %s. Usage: %s turn [--wait S] [--max S] -- <command>\n' "$1" "$(agent_cmd "$TURN_TARGET")" >&2
+				return 2
+				;;
+		esac
+	done
+	if (( $# == 0 )); then
+		printf 'Usage: %s turn [--wait S] [--max S] -- <command>\n' "$(agent_cmd "$TURN_TARGET")" >&2
+		return 2
+	fi
+	if (( max == 0 )); then
+		printf '--max must be at least 1 second.\n' >&2
+		return 2
+	fi
+	if ! mkdir -p "$(dirname "$TURN_LOCK_FILE")"; then
+		printf 'Could not create the folder of the turn lock %s.\n' "$TURN_LOCK_FILE" >&2
+		return 1
+	fi
+	adb=$(adb_bin) || return 1
+	run_bounded 15s 1s "$adb" start-server >/dev/null 2>&1 || true
+	# The body removes this marker when it starts, which tells a busy exit 3 apart from a command's own 3.
+	marker=$(mktemp "${TMPDIR:-/tmp}/agent-android-turn.XXXXXX") || return 1
+	if flock -x -E "$EMULATOR_BUSY_STATUS" -w "$wait" "$TURN_LOCK_FILE" \
+		env AGENT_ANDROID_TURN_MARKER="$marker" "${self[@]}" __turn-body "$max" -- "$@"; then
+		rc=0
+	else
+		rc=$?
+	fi
+	if [[ -e "$marker" ]]; then
+		rm -f "$marker"
+		if (( rc == EMULATOR_BUSY_STATUS )); then
+			report_busy
+		fi
+	fi
+	return "$rc"
+}
+
+# Prints a validated state record "night auto user" from $1, or fails.
+valid_turn_state() {
+	local night auto user extra
+	read -r night auto user extra <<< "$1"
+	[[ -z "$extra" && "$night" =~ ^(yes|no|auto|custom_schedule|custom_bedtime)$ &&
+		"$auto" =~ ^(null|0|1)$ && "$user" =~ ^(null|0|1|2|3)$ ]] || return 1
+	printf '%s %s %s\n' "$night" "$auto" "$user"
+}
+
+# The part of a turn that runs under the lock that cmd_turn's flock holds. It refuses to run
+# without that lock, boots the emulator when it is the target and off, refuses to start while a killed
+# turn's saved state cannot be put back, saves night mode and rotation, brings the browser to the front,
+# runs the command with ANDROID_SERIAL set to the target, and restores the saved state, also when stopped.
+cmd_turn_body() {
+	local max="$1" state saved rc pid fd marker pending turn_process
+	local -a turn_fields
+	shift
+	[[ "${1:-}" == -- ]] && shift
+	# Held by us means: this shell has the lock file open, and nobody else can lock it now.
+	if ! fd=$(lock_fd_number) || flock -n "$TURN_LOCK_FILE" true 2>/dev/null; then
+		printf '__turn-body is internal. Run: %s turn -- COMMAND\n' "$(agent_cmd "$TURN_TARGET")" >&2
+		return 2
+	fi
+	marker="${AGENT_ANDROID_TURN_MARKER:-}"
+	unset AGENT_ANDROID_TURN_MARKER
+	[[ -n "$marker" ]] && rm -f "$marker"
+	if [[ "$TURN_TARGET" == emulator ]]; then
+		EMULATOR_LOCK_FD="$fd"
+		if ! state=$(emulator_state); then
+			printf 'Could not inspect %s through ADB.\n' "$EMULATOR_SERIAL" >&2
+			return 1
+		fi
+		if [[ "$state" != running ]] && ! prepare_emulator headless; then
+			printf 'The emulator did not start; the command did not run. Stop and report the lines above to the user.\n' >&2
+			return 1
+		fi
+	fi
+	if [[ -e "$TURN_STATE_FILE" ]]; then
+		if ! pending=$(valid_turn_state "$(cat "$TURN_STATE_FILE" 2>/dev/null)"); then
+			printf 'The saved turn state in %s is unreadable; the command did not run. Check night mode and rotation, then delete the file.\n' "$TURN_STATE_FILE" >&2
+			return 1
+		fi
+		printf 'Putting back the night mode and rotation that an interrupted turn left changed.\n' >&2
+		if ! restore_turn_device_state "$pending"; then
+			printf 'The command did not run; the saved state stays in %s.\n' "$TURN_STATE_FILE" >&2
+			return 1
+		fi
+		rm -f "$TURN_STATE_FILE"
+	fi
+	if ! saved=$(turn_device_state) || ! saved=$(valid_turn_state "$saved"); then
+		printf 'Could not read the night mode and rotation of the %s; the command did not run.\n' "$TURN_TARGET" >&2
+		return 1
+	fi
+	# Without the saved state a killed turn could not be undone, so the command does not run without it.
+	if ! { printf '%s\n' "$saved" > "$TURN_STATE_FILE.tmp" && mv -f "$TURN_STATE_FILE.tmp" "$TURN_STATE_FILE"; } 2>/dev/null; then
+		printf 'Could not save the night mode and rotation in %s; the command did not run.\n' "$TURN_STATE_FILE" >&2
+		return 1
+	fi
+	if [[ "$TURN_TARGET" == phone ]] && ! ensure_phone_awake; then
+		rm -f "$TURN_STATE_FILE"
+		return 1
+	fi
+	if ! ensure_browser_front; then
+		printf 'The command did not run.\n' >&2
+		rm -f "$TURN_STATE_FILE"
+		return 1
+	fi
+	# Checked after the browser is in front: Android stops a browser in the background, which then does not answer.
+	if [[ "$TURN_TARGET" == phone ]] && ! wait_for_cdp_endpoint "$CDP_FIXED_PORT"; then
+		printf '%s does not answer on CDP port %s; the command did not run.\n' "$TURN_LABEL" "$CDP_FIXED_PORT" >&2
+		rm -f "$TURN_STATE_FILE"
+		return 1
+	fi
+	turn_process=$(< "/proc/$$/stat")
+	turn_process="${turn_process##*) }"
+	read -r -a turn_fields <<< "$turn_process"
+	turn_process="$$:${turn_fields[19]}"
+	# The command stays in the caller's process group (timeout --foreground), so a group signal reaches it
+	# too, and it does not inherit the lock: a daemon that it leaves behind must not hold the screen.
+	( eval "exec $fd>&-"; ANDROID_SERIAL="$TURN_SERIAL" AGENT_ANDROID_IN_TURN="$TURN_TARGET|$turn_process|$TURN_SERIAL" exec timeout --foreground --kill-after=5 "$max" "$@" ) <&0 &
+	pid=$!
+	trap 'kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; restore_turn_device_state "$saved" && rm -f "$TURN_STATE_FILE"; exit 143' TERM INT HUP
+	if wait "$pid"; then rc=0; else rc=$?; fi
+	trap - TERM INT HUP
+	if restore_turn_device_state "$saved"; then
+		rm -f "$TURN_STATE_FILE"
+	fi
+	return "$rc"
+}
+
+# Prints "x y", the center of the node with resource id $2 and package $3 in the UI XML $1. With $4 set, the
+# node must also have focused="true". Fails when no such node exists.
+ui_package_node_center() {
+	local xml="$1" id="$2" package="$3" focused="${4:-}" node bounds
+	node=$(grep -oE '<node [^>]*>' <<< "$xml" | grep -F "resource-id=\"$id\"" | grep -F "package=\"$package\"" |
+		{ if [[ -n "$focused" ]]; then grep -F 'focused="true"'; else cat; fi; } | head -1) || return 1
+	[[ -n "$node" ]] || return 1
+	bounds=$(grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' <<< "$node" | grep -oE '[0-9]+' | tr '\n' ' ')
+	[[ -n "$bounds" ]] || return 1
+	awk '{ printf "%d %d\n", ($1 + $3) / 2, ($2 + $4) / 2 }' <<< "$bounds"
+}
+
+# Prints the package of the resumed activity on the device with serial $1, or fails.
+resumed_package() {
+	local serial="$1" adb dump line
+	adb=$(adb_bin) || return 1
+	dump=$(run_bounded 5s 1s "$adb" -s "$serial" shell dumpsys activity activities 2>/dev/null) || return 1
+	line=$(grep -m1 'topResumedActivity' <<< "$dump") || return 1
+	[[ "$line" =~ \ ([a-zA-Z0-9_.]+)/ ]] || return 1
+	printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# Returns 0 when MetaMask's main window has FLAG_SECURE (its password and phrase screens set it), 1 when it
+# does not (the unlocked wallet), 2 when the flags cannot be read.
+metamask_window_secure() {
+	local adb dump flags
+	adb=$(adb_bin) || return 2
+	dump=$(run_bounded 5s 1s "$adb" -s "$EMULATOR_SERIAL" shell dumpsys window windows 2>/dev/null) || return 2
+	flags=$(awk -v pkg="$METAMASK_PACKAGE" 'index($0, "Window{") && index($0, pkg "/" pkg ".MainActivity}") {inb = 1} inb && / fl=/ {print; exit}' <<< "$dump")
+	[[ -n "$flags" ]] || return 2
+	[[ " $flags " == *" SECURE "* ]] && return 0
+	return 1
+}
+
+# Restarts MetaMask and types its password: types only into MetaMask's focused password field, and reports
+# success only after two readable screens show MetaMask without its password field.
+unlock_metamask() {
+	local adb password count xml field button attempt focused="" seen=0 top secure
+	require_daily_emulator || return 1
+	adb=$(adb_bin) || return 1
+	if [[ ! -r "$EMULATOR_WALLET_FILE" ]]; then
+		printf 'Cannot read the MetaMask password file %s.\n' "$EMULATOR_WALLET_FILE" >&2
+		return 1
+	fi
+	count=$(grep -c '^PASSWORD=' "$EMULATOR_WALLET_FILE" || true)
+	if [[ "$count" != 1 ]]; then
+		printf '%s needs exactly one PASSWORD= line, found %s.\n' "$EMULATOR_WALLET_FILE" "$count" >&2
+		return 1
+	fi
+	password=$(sed -n 's/^PASSWORD=//p' "$EMULATOR_WALLET_FILE")
+	# Android's input text treats spaces, %, quotes and shell characters specially; refuse instead of mangling.
+	if [[ ! "$password" =~ ^[A-Za-z0-9._@+=-]+$ ]]; then
+		printf 'The PASSWORD= line in %s holds characters that the unlock cannot type (allowed: letters, digits, . _ @ + = -).\n' "$EMULATOR_WALLET_FILE" >&2
+		return 1
+	fi
+	if ! run_bounded 10s 1s "$adb" -s "$EMULATOR_SERIAL" shell am force-stop "$METAMASK_PACKAGE" >/dev/null 2>&1 ||
+		! run_bounded 15s 1s "$adb" -s "$EMULATOR_SERIAL" shell monkey -p "$METAMASK_PACKAGE" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
+		printf 'Could not restart MetaMask (%s) on %s.\n' "$METAMASK_PACKAGE" "$EMULATOR_SERIAL" >&2
+		return 1
+	fi
+	printf 'Unlocking MetaMask on the emulator...\n' >&2
+	for (( attempt = 1; attempt <= METAMASK_UNLOCK_ATTEMPTS; attempt++ )); do
+		if xml=$(emulator_ui_xml) && field=$(ui_package_node_center "$xml" login-password-input "$METAMASK_PACKAGE"); then
+			break
+		fi
+		field=""
+		run_bounded 3s 1s sleep 2 >/dev/null 2>&1 || true
+	done
+	if [[ -z "$field" ]]; then
+		printf 'MetaMask showed no password screen after %s checks.\n' "$METAMASK_UNLOCK_ATTEMPTS" >&2
+		return 1
+	fi
+	# shellcheck disable=SC2086 # field holds "x y".
+	run_bounded 5s 1s "$adb" -s "$EMULATOR_SERIAL" shell input tap $field >/dev/null 2>&1 || true
+	for (( attempt = 1; attempt <= 3; attempt++ )); do
+		run_bounded 2s 1s sleep 1 >/dev/null 2>&1 || true
+		if xml=$(emulator_ui_xml) && focused=$(ui_package_node_center "$xml" login-password-input "$METAMASK_PACKAGE" focused); then
+			break
+		fi
+		focused=""
+	done
+	if [[ -z "$focused" ]]; then
+		printf 'The MetaMask password field did not take focus; nothing was typed.\n' >&2
+		return 1
+	fi
+	# The password goes through stdin into a fixed remote command, so it shows in no process list on this
+	# computer; on the emulator it is an argument of Android's input command.
+	if ! printf '%s\n' "$password" | run_bounded 10s 1s "$adb" -s "$EMULATOR_SERIAL" shell 'read -r p && input text "$p"' >/dev/null 2>&1; then
+		printf 'Could not type the MetaMask password.\n' >&2
+		return 1
+	fi
+	# The on-screen keyboard covers the Unlock button; Back closes only the keyboard here.
+	run_bounded 5s 1s "$adb" -s "$EMULATOR_SERIAL" shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+	run_bounded 3s 1s sleep 1 >/dev/null 2>&1 || true
+	if ! xml=$(emulator_ui_xml) || ! button=$(ui_package_node_center "$xml" log-in-button "$METAMASK_PACKAGE"); then
+		printf 'Could not find the MetaMask Unlock button.\n' >&2
+		return 1
+	fi
+	# shellcheck disable=SC2086 # button holds "x y".
+	if ! run_bounded 5s 1s "$adb" -s "$EMULATOR_SERIAL" shell input tap $button >/dev/null 2>&1; then
+		printf 'Could not tap the MetaMask Unlock button.\n' >&2
+		return 1
+	fi
+	# Only positive observations count, with MetaMask resumed: its window without FLAG_SECURE (the wallet
+	# screen animates, so the UI tree is often unreadable), or a readable tree without the password field.
+	# An unreadable screen or unreadable flags prove nothing.
+	for (( attempt = 1; attempt <= 15; attempt++ )); do
+		run_bounded 3s 1s sleep 2 >/dev/null 2>&1 || true
+		if ! top=$(resumed_package "$EMULATOR_SERIAL") || [[ "$top" != "$METAMASK_PACKAGE" ]]; then
+			seen=0
+			continue
+		fi
+		secure=0
+		metamask_window_secure || secure=$?
+		if (( secure == 0 )); then
+			seen=0
+		elif (( secure == 1 )) || { xml=$(emulator_ui_xml) && [[ "$xml" == *"package=\"$METAMASK_PACKAGE\""* ]] &&
+			! ui_package_node_center "$xml" login-password-input "$METAMASK_PACKAGE" >/dev/null; }; then
+			seen=$(( seen + 1 ))
+			(( seen >= 2 )) && break
+		fi
+	done
+	if (( seen < 2 )); then
+		printf 'MetaMask did not confirm the unlock. Check the PASSWORD= line in %s.\n' "$EMULATOR_WALLET_FILE" >&2
+		return 1
+	fi
+	run_bounded 5s 1s "$adb" -s "$EMULATOR_SERIAL" shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+	printf 'MetaMask is unlocked.\n' >&2
+}
+
+# Brings the browser to the front and confirms that it is the resumed app.
+ensure_browser_front() {
+	local adb attempt top
+	adb=$(adb_bin) || return 1
+	# A browser that is already in front stays untouched: starting it again takes the focus from the
+	# page for a moment, which fires the page's blur handlers.
+	if top=$(resumed_package "$TURN_SERIAL") && [[ "$top" == "$TURN_PACKAGE" ]]; then
+		return 0
+	fi
+	if ! run_bounded 10s 1s "$adb" -s "$TURN_SERIAL" shell am start -n "$TURN_PACKAGE/$EMULATOR_CDP_ACTIVITY" >/dev/null 2>&1; then
+		printf 'Could not start %s on the %s.\n' "$TURN_LABEL" "$TURN_TARGET" >&2
+		return 1
+	fi
+	for (( attempt = 1; attempt <= 10; attempt++ )); do
+		if top=$(resumed_package "$TURN_SERIAL") && [[ "$top" == "$TURN_PACKAGE" ]]; then
+			return 0
+		fi
+		run_bounded 2s 1s sleep 0.5 >/dev/null 2>&1 || true
+	done
+	printf '%s did not come to the front of the %s.\n' "$TURN_LABEL" "$TURN_TARGET" >&2
+	return 1
+}
+
+# Returns 0 when a scrcpy process mirrors the emulator.
+emulator_mirror_open() {
+	local pid args
+	for pid in $(pgrep -x scrcpy 2>/dev/null); do
+		args=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || continue
+		[[ " $args " == *" --serial $EMULATOR_SERIAL "* ]] && return 0
+	done
+	return 1
+}
+
+# A mirror shows a "disconnected" picture for a moment after the emulator stops. Waiting for it keeps
+# its workspace from looking used to a start that follows at once.
+wait_for_emulator_mirror_exit() {
+	local attempt
+	for (( attempt = 1; attempt <= EMULATOR_STOP_ATTEMPTS; attempt++ )); do
+		emulator_mirror_open || return 0
+		run_bounded 2s 1s sleep 0.2 >/dev/null 2>&1 || true
+	done
+	printf 'The mirror window of %s is still open.\n' "$EMULATOR_SERIAL" >&2
+}
+
+# Shows the emulator in a window and returns at once, for an agent whose owner wants to watch: boots it
+# with its own window when it is off, or opens a detached scrcpy mirror when it runs without a window.
+# The lock covers the check, the launch and the start-up check.
+cmd_emulator_window() {
+	local adb scrcpy pid rc
+	if take_emulator_lock "$EMULATOR_START_LOCK_WAIT"; then
+		:
+	else
+		rc=$?
+		(( rc == EMULATOR_BUSY_STATUS )) && report_busy
+		return "$rc"
+	fi
+	if prepare_emulator window; then :; else rc=$?; release_emulator_lock; return "$rc"; fi
+	if (( EMULATOR_STARTED_WINDOW )) || emulator_window_open; then
+		printf 'The emulator runs in its own window. Closing that window shuts the emulator down.\n' >&2
+		release_emulator_lock
+		return 0
+	fi
+	if emulator_mirror_open; then
+		printf 'A mirror window already shows the emulator. Closing it leaves the emulator running.\n' >&2
+		release_emulator_lock
+		return 0
+	fi
+	adb=$(adb_bin) || { release_emulator_lock; return 1; }
+	if ! scrcpy=$(scrcpy_bin); then
+		printf 'scrcpy is not available.\n' >&2
+		release_emulator_lock
+		return 1
+	fi
+	scrcpy_env_args "$adb"
+	if ! mkdir -p "$(dirname "$EMULATOR_MIRROR_LOG_FILE")"; then
+		printf 'Could not create the folder of %s.\n' "$EMULATOR_MIRROR_LOG_FILE" >&2
+		release_emulator_lock
+		return 1
+	fi
+	( [[ -z "$EMULATOR_LOCK_FD" ]] || exec {EMULATOR_LOCK_FD}>&-
+	  exec setsid env "${SCRCPY_ENV_ARGS[@]}" "$scrcpy" --serial "$EMULATOR_SERIAL" --no-audio --stay-awake --keep-active \
+		--disable-screensaver "${EMULATOR_MIRROR_ARGS[@]}" ) < /dev/null > "$EMULATOR_MIRROR_LOG_FILE" 2>&1 &
+	pid=$!
+	run_bounded 4s 1s sleep 2 >/dev/null 2>&1 || true
+	release_emulator_lock
+	if ! process_alive "$pid"; then
+		printf 'The mirror window closed at once. Last lines of %s:\n' "$EMULATOR_MIRROR_LOG_FILE" >&2
+		tail -n 5 "$EMULATOR_MIRROR_LOG_FILE" >&2 || true
+		return 1
+	fi
+	printf 'A mirror window shows the emulator. Closing it leaves the emulator running.\n' >&2
+}
+
+# Prints how an agent checks a web page on the emulator. Agents read it before their first Android command.
+cmd_agent_help() {
+	cat <<'EOF'
+Check a web page on Android. It runs on the emulator; put --phone after agent-android for the
+user's phone, only when the user asked for the phone.
+
+  agent-android open http://localhost:<port>   # a tab of your own; boots the emulator and links the port when needed
+  agent-android screenshot <file>              # your tab comes to the front first
+  agent-android eval <js>                      # also click, fill, console, errors, set viewport <w> <h>, set media dark
+  agent-android close                          # at the end, also after a failure
+
+These are agent-browser commands on a tab and session of your own; agent-browser skills get core
+has their syntax. Agents share the one screen in turns: open and screenshot take their turn themselves, and a command that fails says what to do
+next. Take the turn yourself for steps that belong together and for a device command (a real
+touch, a system setting): adb targets that device inside the turn, and the turn puts night mode
+and rotation back.
+  agent-android turn -- sh -c 'agent-android front && adb shell input tap <x> <y> && agent-android screenshot <file>'
+The first tap after a tab comes to the front is often lost: use click unless the check is about touch.
+When the user wants to watch: agent-android emulator window
+On the phone, use adb only inside a turn: the phone's name stays private.
+The owner's commands (mirror, pair, start and stop the emulator): agent-android help owner
+EOF
+	# From the settings at the top of this file, so that a change of browser needs no change here.
+	printf 'The browsers are %s on the emulator and %s on the phone; both call themselves Chrome.\n' "$EMULATOR_CDP_LABEL" "$CDP_BROWSER_LABEL"
+}
+
+cmd_emulator_headless() {
+	prepare_emulator_locked headless || return $?
+	printf 'Emulator %s runs without a window (adb serial %s). Agents leave it running. The user views it with: agent-android emulator window, and stops it with: agent-android emulator stop\n' "$EMULATOR_AVD_NAME" "$EMULATOR_SERIAL" >&2
+}
+
+cmd_emulator_start() {
+	local rc
+	prepare_emulator_locked window || return $?
+	if (( EMULATOR_STARTED_WINDOW )) || emulator_window_open; then
+		printf 'The emulator window is open. Closing it shuts the emulator down; minimize it to keep the emulator running for agents.\n' >&2
+		return 0
+	fi
+	if run_scrcpy "$EMULATOR_SERIAL" emulator; then
+		rc=0
+	else
+		rc=$?
+	fi
+	printf 'The emulator keeps running for agents (adb serial %s). The user stops it with: agent-android emulator stop\n' "$EMULATOR_SERIAL" >&2
+	return "$rc"
+}
+
+cmd_emulator_stop() {
+	local state adb attempt listed rc
+	if take_emulator_lock 0; then
+		:
+	else
+		rc=$?
+		(( rc == EMULATOR_BUSY_STATUS )) && printf 'An agent holds a turn on the emulator. Stop it after the turn ends.\n' >&2
+		return "$rc"
+	fi
+	if cmd_emulator_stop_locked; then rc=0; else rc=$?; fi
+	release_emulator_lock
+	return "$rc"
+}
+
+cmd_emulator_stop_locked() {
+	local state adb attempt listed
+	if ! state=$(emulator_state); then
+		printf 'Could not inspect %s through ADB.\n' "$EMULATOR_SERIAL" >&2
+		return 1
+	fi
+	case "$state" in
+		absent)
+			wait_for_emulator_mirror_exit
+			printf 'The emulator is not running.\n'
+			return 0
+			;;
+		other:*)
+			printf 'Refusing to stop %s: it runs AVD %s, not %s.\n' "$EMULATOR_SERIAL" "${state#other:}" "$EMULATOR_AVD_NAME" >&2
+			return 1
+			;;
+	esac
+	adb=$(adb_bin) || return 1
+	if ! run_bounded 10s 1s "$adb" -s "$EMULATOR_SERIAL" emu kill >/dev/null 2>&1; then
+		printf 'Could not ask %s to shut down.\n' "$EMULATOR_SERIAL" >&2
+		return 1
+	fi
+	# A new boot fails while the old instance still holds the AVD, so wait until ADB drops it.
+	for (( attempt = 1; attempt <= EMULATOR_STOP_ATTEMPTS; attempt++ )); do
+		listed=0
+		emulator_listed || listed=$?
+		if (( listed == 1 )); then
+			wait_for_emulator_mirror_exit
+			printf 'Emulator stopped.\n'
+			return 0
+		fi
+		run_bounded 2s 1s sleep 1 >/dev/null 2>&1 || true
+	done
+	printf 'Emulator %s is still listed by ADB; it may still be shutting down.\n' "$EMULATOR_SERIAL" >&2
+	return 1
+}
+
+# Prints "pid:starttime:kind" of the agent that runs this command: the nearest ancestor process that is not a
+# shell or a command wrapper. The start time tells a process apart from a later one with the same pid.
+ab_agent_process() {
+	local pid="$PPID" chosen="" nearest="" comm stat rest
+	local -a fields
+	while (( pid > 1 )); do
+		comm=$(< "/proc/$pid/comm") || break
+		if [[ " $AB_AGENT_COMMANDS " == *" $comm "* ]]; then
+			chosen="$pid"
+			break
+		fi
+		case "$comm" in
+			bash|sh|dash|zsh|fish|timeout|flock|env|setsid|nohup|xargs|time|sudo|agent-android) ;;
+			*) [[ -n "$nearest" ]] || nearest="$pid" ;;
+		esac
+		stat=$(< "/proc/$pid/stat") || break
+		rest="${stat##*) }"
+		read -r -a fields <<< "$rest"
+		pid="${fields[1]}"
+	done
+	# "agent" marks a known agent program; "helper" a process that may end while its agent goes on.
+	local kind=agent
+	if [[ -z "$chosen" ]]; then
+		kind=helper
+		chosen="${nearest:-$PPID}"
+	fi
+	stat=$(< "/proc/$chosen/stat") || return 1
+	rest="${stat##*) }"
+	read -r -a fields <<< "$rest"
+	printf '%s:%s:%s\n' "$chosen" "${fields[19]}" "$kind"
+}
+
+# Succeeds while the process "pid:starttime" in $1 still runs.
+ab_process_alive() {
+	local pid start stat rest
+	local -a fields
+	IFS=: read -r pid start _ <<< "$1"
+	[[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/stat" ]] || return 1
+	stat=$(< "/proc/$pid/stat") || return 1
+	rest="${stat##*) }"
+	read -r -a fields <<< "$rest"
+	[[ "${fields[19]}" == "$start" ]]
+}
+
+# Prints this agent's browser session name on target $1. One name per agent and target, whatever shell or
+# script asks: a name that changes makes agent-browser start a new session on a new blank tab.
+# $2 is the agent's process from ab_agent_process, the key when the environment names no agent.
+ab_session_name() {
+	local key="${AGENT_ANDROID_AGENT:-${PI_SESSION_ID:-$2}}"
+	printf 'pi-%s-%s\n' "${1:0:1}" "$(printf %s "$key" | md5sum | cut -c1-16)"
+}
+
+# Succeeds when the caller runs inside a turn on target $1 that is still running. The marker names the
+# turn's process and device, so the marker of a turn that ended, or one set by hand, counts for nothing.
+ab_in_turn() {
+	local target body serial
+	IFS='|' read -r target body serial <<< "${AGENT_ANDROID_IN_TURN:-}"
+	[[ "$target" == "$1" && -n "$serial" && "${ANDROID_SERIAL:-}" == "$serial" ]] || return 1
+	if [[ "$1" == emulator && "$serial" != "$EMULATOR_SERIAL" ]] || [[ "$1" == phone && "$serial" == emulator-* ]]; then
+		return 1
+	fi
+	# The turn's own process holds the lock for as long as it runs.
+	ab_process_alive "$body"
+}
+
+# Prints the session name of another agent on target $1 whose process still runs; $2 is the caller's.
+ab_other_live_agent() {
+	local owner name
+	for owner in "$AB_STATE_DIR"/pi-"${1:0:1}"-*.owner; do
+		[[ -f "$owner" ]] || continue
+		name="${owner##*/}"
+		name="${name%.owner}"
+		[[ "$name" != "$2" ]] || continue
+		if ab_process_alive "$(< "$owner")"; then
+			printf '%s\n' "$name"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Closes what agents left behind on target $1 (browser port $2) after their process ended: their tabs,
+# their session and, on the phone, the port links that they added. $3 is the caller's own session name.
+ab_sweep() {
+	local target="$1" port="$2" mine="$3" owner name id record
+	# Without the browser's tab list nothing can be closed: the records stay for a later sweep.
+	ab_browser_tabs "$port" >/dev/null || return 0
+	for owner in "$AB_STATE_DIR"/pi-"${target:0:1}"-*.owner; do
+		[[ -f "$owner" ]] || continue
+		name="${owner##*/}"
+		name="${name%.owner}"
+		[[ "$name" != "$mine" ]] || continue
+		record=$(< "$owner")
+		ab_process_alive "$record" && continue
+		# A helper can end while its agent works on: its session, which ends after minutes without a
+		# command, then tells whether the agent is still there.
+		if [[ "$record" == *:helper ]] && ab_session_active "$name"; then
+			continue
+		fi
+		if ab_session_active "$name"; then
+			agent-browser --session "$name" --cdp "$port" --pin-tab close >/dev/null 2>&1 || true
+		fi
+		if [[ -f "$AB_STATE_DIR/$name" ]]; then
+			while read -r id; do
+				[[ "$id" =~ ^[A-Za-z0-9-]+$ ]] || continue
+				run_bounded 5s 1s curl --silent --output /dev/null --max-time 3 "http://127.0.0.1:$port/json/close/$id" || true
+			done < "$AB_STATE_DIR/$name"
+		fi
+		# Its port links pass to the caller, who may use the same port; the last agent's close removes them.
+		if [[ -f "$AB_STATE_DIR/$name.links" ]]; then
+			cat "$AB_STATE_DIR/$name.links" >> "$AB_STATE_DIR/$mine.links"
+		fi
+		rm -f "$AB_STATE_DIR/$name" "$AB_STATE_DIR/$name.links" "$owner"
+	done
+}
+
+ab_session_active() {
+	agent-browser session list --json 2>/dev/null | jq -e --arg n "$1" '.data.sessions | index($n) != null' >/dev/null 2>&1
+}
+
+# Prints the DevTools target ids of the browser on port $1, or fails when the browser does not answer.
+ab_browser_tabs() {
+	local out
+	out=$(run_bounded 5s 1s curl --silent --fail --max-time 3 "http://127.0.0.1:$1/json/list" 2>/dev/null) || return 1
+	jq -r '.[].id' <<< "$out" 2>/dev/null
+}
+
+# Succeeds when a tab that this agent opened (its DevTools target ids are in file $2) still exists in the
+# browser on port $1. agent-browser ends an idle session after some minutes and binds the next one to the
+# same tab again, so the tab, not the session, tells whether the agent still has its own tab.
+ab_own_tab_alive() {
+	local port="$1" state="$2" ids
+	[[ -s "$state" ]] || return 1
+	ids=$(ab_browser_tabs "$port") || return 1
+	[[ -n "$ids" ]] && grep -qxFf "$state" <<< "$ids"
+}
+
+# Brings this agent's own tab to the front of the browser. $@ is the agent-browser command line of its session.
+ab_front() {
+	local id
+	id=$("$@" tab list --json 2>/dev/null | jq -r '.data.tabs[] | select(.active) | .tabId' 2>/dev/null) || id=""
+	if [[ -z "$id" ]]; then
+		printf 'Could not find your tab; open it again with open <url>.\n' >&2
+		return 1
+	fi
+	"$@" tab "$id" >/dev/null
+}
+
+# Makes http://localhost:$2 on the turn's device reach port $2 of this computer. A link that already does
+# so stays untouched. On the phone, a link that this agent added is noted in $3, so that close removes it.
+ab_link_port() {
+	local target="$1" port="$2" links="$3" adb list existing
+	adb=$(adb_bin) || return 1
+	if ! ab_in_turn "$target"; then
+		printf 'No running turn on the %s to link port %s in.\n' "$target" "$port" >&2
+		return 1
+	fi
+	if ! list=$(run_bounded 5s 1s "$adb" -s "$ANDROID_SERIAL" reverse --list 2>/dev/null); then
+		printf 'Could not list the port links of the %s; the page was not opened.\n' "$target" >&2
+		return 1
+	fi
+	existing=$(awk -v l="tcp:$port" '$2 == l { print $3; exit }' <<< "$list")
+	[[ "$existing" == "tcp:$port" ]] && return 0
+	if [[ -n "$existing" ]]; then
+		printf 'localhost:%s on the %s already leads to %s of this computer; the page was not opened. Serve your page on another port.\n' "$port" "$target" "$existing" >&2
+		return 1
+	fi
+	if ! run_bounded 5s 1s "$adb" -s "$ANDROID_SERIAL" reverse --no-rebind "tcp:$port" "tcp:$port" >/dev/null 2>&1; then
+		printf 'Could not link port %s to the %s; the page was not opened.\n' "$port" "$target" >&2
+		return 1
+	fi
+	if [[ "$target" == phone ]]; then
+		printf '%s\n' "$port" >> "$links"
+	fi
+}
+
+# Ends this agent's session $2 on target $1 (browser port $3) and closes its tabs and, on the phone,
+# its port links. Returns 1 when a tab stays open, and 3 when the agent had nothing on this target.
+ab_close_target() {
+	local target="$1" name="$2" port="$3" state="$AB_STATE_DIR/$2" id ids left attempt heir serial link
+	if [[ ! -e "$state" && ! -e "$state.links" && ! -e "$state.owner" ]] && ! ab_session_active "$name"; then
+		return 3
+	fi
+	if ab_session_active "$name"; then
+		agent-browser --session "$name" --cdp "$port" --pin-tab close >/dev/null 2>&1 || true
+	fi
+	if [[ -f "$state" ]]; then
+		while read -r id; do
+			[[ "$id" =~ ^[A-Za-z0-9-]+$ ]] || continue
+			run_bounded 5s 1s curl --silent --output /dev/null --max-time 3 "http://127.0.0.1:$port/json/close/$id" || true
+		done < "$state"
+		# A tab that the browser still lists stays on record, so that a later close can retry.
+		# The browser closes a tab a moment after it accepts the request.
+		left=""
+		for attempt in 1 2 3 4 5; do
+			if ! ids=$(ab_browser_tabs "$port"); then
+				printf 'The browser on the %s does not answer, so your tabs there stay on record. Run close again when it is back.\n' "$target" >&2
+				return 1
+			fi
+			left=$(grep -xFf "$state" <<< "$ids") || left=""
+			[[ -z "$left" ]] && break
+			run_bounded 2s 1s sleep 0.5 >/dev/null 2>&1 || true
+		done
+		if [[ -n "$left" ]]; then
+			printf '%s\n' "$left" > "$state"
+			printf 'Could not close all your tabs on the %s. Run the same command again.\n' "$target" >&2
+			return 1
+		fi
+		rm -f "$state"
+	fi
+	if [[ -f "$state.links" ]]; then
+		# Only the phone gets here. A phone that is gone has lost its links already. A link passes
+		# to another agent that still runs, because that agent may use the same port.
+		if heir=$(ab_other_live_agent "$target" "$name"); then
+			cat "$state.links" >> "$AB_STATE_DIR/$heir.links"
+		elif select_phone_turn_target 2>/dev/null && serial="$TURN_SERIAL"; then
+			while read -r link; do
+				[[ "$link" =~ ^[0-9]{1,5}$ ]] || continue
+				run_bounded 5s 1s "$(adb_bin)" -s "$serial" reverse --remove "tcp:$link" >/dev/null 2>&1 || true
+			done < "$state.links"
+		fi
+		rm -f "$state.links"
+	fi
+	rm -f "$state.owner"
+}
+
+# Runs agent-browser for this agent on the browser of target $1 (emulator or phone). The agent gets one
+# session, acts only on tabs that it opened with "open", and cannot list or select other tabs. Without a
+# tab of its own (none opened yet, or closed) every other command is refused with AB_NO_TAB_STATUS,
+# because agent-browser would start a new session on a blank tab and report on that.
+# Commands that need the screen (AB_SCREEN_VERBS) take a turn by themselves unless they run inside one,
+# and bring the agent's tab to the front. "open" also links a localhost port to the device.
+cmd_ab() {
+	local target="$1" port name state verb rc id url host link serial out agent arg closed other failed=0 quoted
+	shift
+	if [[ "$target" == phone ]]; then port="$CDP_FIXED_PORT"; else port="$EMULATOR_CDP_PORT"; fi
+	verb="${1:-}"
+	if [[ -z "$verb" || "$verb" == -* ]]; then
+		printf 'Usage: %s <agent-browser command> [arguments]. The session, port and tab are set for you.\n' "$(agent_cmd "$target")" >&2
+		return 2
+	fi
+	# goto and navigate are agent-browser's other names for open.
+	if [[ "$verb" == goto || "$verb" == navigate ]]; then
+		verb=open
+		set -- open "${@:2}"
+	fi
+	if [[ " $AB_VERBS " != *" $verb "* ]]; then
+		printf 'agent-android does not run %s as a browser command. It runs: %s\n' "$verb" "$AB_VERBS" >&2
+		return 2
+	fi
+	for arg in "$@"; do
+		if [[ "$arg" =~ ^--(session|session-name|cdp|pin-tab|no-pin-tab|restore|profile|provider|auto-connect|namespace|new-tab)(=.*)?$ ]]; then
+			printf 'agent-android refuses %s: the session, the browser and the tab are set for you.\n' "$arg" >&2
+			return 2
+		fi
+	done
+	if ! agent=$(ab_agent_process); then
+		printf 'Could not find the process of this agent.\n' >&2
+		return 1
+	fi
+	name=$(ab_session_name "$target" "$agent")
+	state="$AB_STATE_DIR/$name"
+	local -a base=(agent-browser --session "$name" --cdp "$port" --pin-tab)
+	case "$verb" in
+		open)
+			if [[ -z "${2:-}" || "$2" == -* ]]; then
+				printf 'Usage: %s open <url>\n' "$(agent_cmd "$target")" >&2
+				return 2
+			fi
+			;;
+		close)
+			if (( $# > 1 )); then
+				printf 'close takes no arguments: it ends your session and closes the tabs that you opened.\n' >&2
+				return 2
+			fi
+			closed=""
+			for other in emulator phone; do
+				if [[ "$other" == phone ]]; then port="$CDP_FIXED_PORT"; else port="$EMULATOR_CDP_PORT"; fi
+				if ab_close_target "$other" "$(ab_session_name "$other" "$agent")" "$port"; then
+					closed="${closed:+$closed and }the $other"
+				else
+					rc=$?
+					(( rc == 3 )) || failed=1
+				fi
+			done
+			if [[ -n "$closed" ]]; then
+				printf 'Closed your session and your tabs on %s.\n' "$closed"
+			elif (( ! failed )); then
+				printf 'You had no tab open.\n'
+			fi
+			return "$failed"
+			;;
+		tab)
+			if [[ $# -ne 2 || "$2" != close ]]; then
+				printf 'agent-android refuses tab %s: you act only on your own tab. Use open <url>, front, tab close or close.\n' "${2:-}" >&2
+				return 2
+			fi
+			;;
+	esac
+	if [[ "$verb" != open ]] && ! ab_own_tab_alive "$port" "$state"; then
+		other=phone
+		[[ "$target" == phone ]] && other=emulator
+		if [[ "$other" == phone ]]; then port="$CDP_FIXED_PORT"; else port="$EMULATOR_CDP_PORT"; fi
+		if ab_own_tab_alive "$port" "$AB_STATE_DIR/$(ab_session_name "$other" "$agent")"; then
+			quoted=$(printf ' %q' "$@")
+			printf 'Your tab is on the %s, not on the %s; the command did not run. Run: %s%s\n' "$other" "$target" "$(agent_cmd "$other")" "$quoted" >&2
+		else
+			printf 'You have no tab of your own on the %s; the command did not run. Open one first: %s open <url>\n' "$target" "$(agent_cmd "$target")" >&2
+		fi
+		return "$AB_NO_TAB_STATUS"
+	fi
+	if [[ " $AB_SCREEN_VERBS " == *" $verb "* ]] && ! ab_in_turn "$target"; then
+		if [[ "$target" == phone ]]; then
+			select_phone_turn_target || return 1
+		fi
+		if [[ "$target" == phone ]]; then
+			cmd_turn -- "$0" --phone "$@"
+		else
+			cmd_turn -- "$0" "$@"
+		fi
+		return
+	fi
+	case "$verb" in
+		open)
+			url="$2"
+			if ! mkdir -p "$AB_STATE_DIR"; then
+				printf 'Could not create %s.\n' "$AB_STATE_DIR" >&2
+				return 1
+			fi
+			# Tabs and links of agents that ended without close go first; this agent's process marks its own files.
+			ab_sweep "$target" "$port" "$name"
+			printf '%s\n' "$agent" > "$state.owner"
+			shopt -s nocasematch
+			if [[ "$url" =~ ^(https?)://(localhost|127\.0\.0\.1|10\.0\.2\.2):([0-9]{1,5})([/?#].*)?$ ]]; then
+				shopt -u nocasematch
+				host="${BASH_REMATCH[2]}"
+				link="${BASH_REMATCH[3]}"
+				# 10.0.2.2 is the emulator's own name for this computer, but a browser may upgrade it to HTTPS.
+				if [[ "$host" == 10.0.2.2 ]]; then
+					url="${BASH_REMATCH[1],,}://localhost:$link${BASH_REMATCH[4]}"
+				fi
+				ab_link_port "$target" "$link" "$state.links" || return 1
+			fi
+			shopt -u nocasematch
+			if out=$("${base[@]}" open "$url" "${@:3}" 2>&1); then rc=0; else rc=$?; fi
+			# A session that follows one whose tab was closed still looks for that tab: give it a new one.
+			if (( rc != 0 )) && [[ "$out" == *"tab_gone: bound tab is gone"* ]]; then
+				if out=$("${base[@]}" tab new "$url" "${@:3}" 2>&1); then rc=0; else rc=$?; fi
+			fi
+			printf '%s\n' "$out"
+			if [[ "$out" == *"Could not create a Tab"* ]]; then
+				printf 'The browser on the %s refuses new tabs, which happens when it has a second window. Stop and tell the user: close the other window in the browser menu, under Manage windows.\n' "$target" >&2
+			fi
+			# Also after a failed load: the session then sits on a tab that close must remove.
+			if id=$("${base[@]}" tab list --json 2>/dev/null | jq -r '.data.tabs[] | select(.active) | .targetId' 2>/dev/null) &&
+				[[ "$id" =~ ^[A-Za-z0-9-]+$ ]]; then
+				grep -qxF "$id" "$state" 2>/dev/null || printf '%s\n' "$id" >> "$state"
+			elif (( rc == 0 )); then
+				printf 'Your tab opened, but it could not be put on record, so close will not find it. Run: %s open <url> again.\n' "$(agent_cmd "$target")" >&2
+				return 1
+			fi
+			(( rc == 0 )) && { ab_front "${base[@]}" || true; }
+			return "$rc"
+			;;
+		front)
+			ab_front "${base[@]}"
+			return
+			;;
+	esac
+	if [[ " $AB_SCREEN_VERBS " == *" $verb "* ]]; then
+		ab_front "${base[@]}" || return 1
+		# A tab draws only after it came to the front.
+		"${base[@]}" wait 300 >/dev/null 2>&1 || true
+	fi
+	"${base[@]}" "$@"
+}
+
+# A page on a phone whose screen is off or locked is hidden: it draws nothing and ignores taps. Wakes the
+# phone when it sleeps, and fails when it stays asleep or shows its lock screen, which only the user can pass.
+ensure_phone_awake() {
+	local adb power window attempt
+	adb=$(adb_bin) || return 1
+	for attempt in 1 2 3 4; do
+		power=$(run_bounded 5s 1s "$adb" -s "$TURN_SERIAL" shell dumpsys power 2>/dev/null) || power=""
+		[[ "$power" == *"mWakefulness=Awake"* ]] && break
+		# The last pass only reads the result of the third wake.
+		(( attempt == 4 )) && break
+		run_bounded 5s 1s "$adb" -s "$TURN_SERIAL" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+		run_bounded 2s 1s sleep 1 >/dev/null 2>&1 || true
+	done
+	if [[ "$power" != *"mWakefulness=Awake"* ]]; then
+		printf 'The screen of the phone stays off; the command did not run. Ask the user to turn it on.\n' >&2
+		return 1
+	fi
+	window=$(run_bounded 5s 1s "$adb" -s "$TURN_SERIAL" shell dumpsys window 2>/dev/null) || window=""
+	if [[ "$window" != *"isKeyguardShowing=false"* ]]; then
+		printf 'The phone is locked; the command did not run. Ask the user to unlock it.\n' >&2
+		return 1
+	fi
+}
+
+# Points a turn at the phone. Only the user's pinned phone qualifies: the device whose DevTools socket is
+# forwarded to the phone's CDP port and whose Android serial is the configured one. The turn body checks
+# that the browser answers there. It connects and forwards nothing: the user's agent-android session owns both.
+select_phone_turn_target() {
+	local forwards serial actual
+	load_config
+	if [[ -z "$PHONE_ANDROID_SERIAL" ]]; then
+		printf 'No phone is set up; the command did not run. The user connects the phone with: agent-android\n' >&2
+		return 1
+	fi
+	if ! forwards=$(adb_forward_list 2>/dev/null); then
+		printf 'Could not list the adb forwards; the command did not run.\n' >&2
+		return 1
+	fi
+	serial=$(awk -v port="tcp:$CDP_FIXED_PORT" -v remote="$CDP_REMOTE_SOCKET" \
+		'$2 == port && $1 !~ /^emulator-/ && ($3 == remote || index($3, remote "_") == 1) { print $1; exit }' <<< "$forwards")
+	if [[ -z "$serial" ]]; then
+		printf 'No phone serves CDP port %s; the command did not run. The user connects the phone with: agent-android\n' "$CDP_FIXED_PORT" >&2
+		return 1
+	fi
+	if ! actual=$(android_serial_for "$serial") || [[ "$actual" != "$PHONE_ANDROID_SERIAL" ]]; then
+		printf 'The device on CDP port %s is not the connected phone of the user; the command did not run.\n' "$CDP_FIXED_PORT" >&2
+		return 1
+	fi
+	TURN_TARGET="phone"
+	TURN_SERIAL="$serial"
+	TURN_LOCK_FILE="$PHONE_LOCK_FILE"
+	TURN_STATE_FILE="$PHONE_TURN_STATE_FILE"
+	TURN_PACKAGE="$CDP_PACKAGE"
+	TURN_LABEL="$CDP_BROWSER_LABEL"
+}
+
+# Updates the emulator's browser from its GitHub releases: the newest full release whose title matches
+# EMULATOR_BROWSER_RELEASE and that carries the APK EMULATOR_BROWSER_APK with a .sha256 file. It installs
+# only a file whose checksum matches, and Android itself refuses an APK that another key signed.
+cmd_emulator_update_browser() {
+	local adb releases pick tag apk_url sum_url installed dir want got rc
+	for tool in curl jq sha256sum; do
+		if ! command -v "$tool" >/dev/null 2>&1; then
+			printf 'update-browser needs %s.\n' "$tool" >&2
+			return 1
+		fi
+	done
+	adb=$(adb_bin) || return 1
+	if take_emulator_lock "$EMULATOR_START_LOCK_WAIT"; then
+		:
+	else
+		rc=$?
+		(( rc == EMULATOR_BUSY_STATUS )) && report_busy
+		return "$rc"
+	fi
+	if cmd_emulator_update_browser_locked "$adb"; then rc=0; else rc=$?; fi
+	release_emulator_lock
+	return "$rc"
+}
+
+cmd_emulator_update_browser_locked() {
+	local adb="$1" releases pick tag apk_url sum_url installed dir want got
+	prepare_emulator headless || return 1
+	installed=$(run_bounded 10s 1s "$adb" -s "$EMULATOR_SERIAL" shell dumpsys package "$EMULATOR_CDP_PACKAGE" 2>/dev/null |
+		sed -n 's/^ *versionName=//p' | head -1 | tr -d '\r')
+	if [[ -z "$installed" ]]; then
+		printf '%s (%s) is not installed on the emulator.\n' "$EMULATOR_CDP_LABEL" "$EMULATOR_CDP_PACKAGE" >&2
+		return 1
+	fi
+	if ! releases=$(run_bounded 40s 1s curl --silent --fail --max-time 30 "https://api.github.com/repos/$EMULATOR_BROWSER_REPO/releases?per_page=40"); then
+		printf 'Could not read the releases of %s from GitHub.\n' "$EMULATOR_BROWSER_REPO" >&2
+		return 1
+	fi
+	# A release that GitHub still marks as a prerelease is not rolled out yet.
+	if ! pick=$(jq -r --arg title "$EMULATOR_BROWSER_RELEASE" --arg apk "$EMULATOR_BROWSER_APK" '
+		[.[] | select(.prerelease == false and .draft == false and (.name | test($title)))
+			| {tag: .tag_name,
+				apk: ([.assets[] | select(.name == $apk) | .browser_download_url][0]),
+				sum: ([.assets[] | select(.name == ($apk + ".sha256")) | .browser_download_url][0])}
+			| select(.apk != null and .sum != null)][0]
+		| if . == null then empty else [.tag, .apk, .sum] | @tsv end' <<< "$releases") || [[ -z "$pick" ]]; then
+		printf 'No full release of %s has %s with a checksum file.\n' "$EMULATOR_BROWSER_REPO" "$EMULATOR_BROWSER_APK" >&2
+		return 1
+	fi
+	IFS=$'\t' read -r tag apk_url sum_url <<< "$pick"
+	if [[ "${tag#v}" == "$installed" ]]; then
+		printf '%s %s on the emulator is the newest release.\n' "$EMULATOR_CDP_LABEL" "$installed"
+		return 0
+	fi
+	if ! dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-android-browser.XXXXXX"); then
+		return 1
+	fi
+	printf 'Downloading %s %s (installed: %s)...\n' "$EMULATOR_CDP_LABEL" "${tag#v}" "$installed" >&2
+	if ! curl --silent --fail --location --max-time 1800 --output "$dir/$EMULATOR_BROWSER_APK" "$apk_url" ||
+		! curl --silent --fail --location --max-time 60 --output "$dir/sum" "$sum_url"; then
+		printf 'Could not download %s %s.\n' "$EMULATOR_CDP_LABEL" "${tag#v}" >&2
+		rm -rf "$dir"
+		return 1
+	fi
+	read -r want _ < "$dir/sum" || want=""
+	got=$(sha256sum "$dir/$EMULATOR_BROWSER_APK")
+	got="${got%% *}"
+	if [[ ! "$want" =~ ^[0-9a-f]{64}$ || "$want" != "$got" ]]; then
+		printf 'The checksum of the downloaded %s does not match its .sha256 file; nothing was installed.\n' "$EMULATOR_BROWSER_APK" >&2
+		rm -rf "$dir"
+		return 1
+	fi
+	if ! run_bounded 300s 5s "$adb" -s "$EMULATOR_SERIAL" install -r "$dir/$EMULATOR_BROWSER_APK" >/dev/null 2>&1; then
+		printf 'Android refused the new %s; version %s stays installed.\n' "$EMULATOR_CDP_LABEL" "$installed" >&2
+		rm -rf "$dir"
+		return 1
+	fi
+	rm -rf "$dir"
+	# An update stops the browser: start it again and renew its DevTools forward.
+	if ! ensure_emulator_devtools "$EMULATOR_SERIAL"; then
+		printf '%s is updated to %s, but its DevTools did not come back. Run: agent-android emulator headless\n' "$EMULATOR_CDP_LABEL" "${tag#v}" >&2
+		return 1
+	fi
+	printf '%s on the emulator is updated from %s to %s.\n' "$EMULATOR_CDP_LABEL" "$installed" "${tag#v}"
+}
+
+cmd_emulator() {
+	local action="${1:-start}"
+	# Only MetaMask has a password; naming the wallet leaves room for another one.
+	if [[ "$action" == unlock ]]; then
+		if (( $# != 2 )) || [[ "$2" != metamask ]]; then
+			printf 'Name the wallet to unlock: agent-android emulator unlock metamask\n' >&2
+			return 2
+		fi
+		cmd_emulator_unlock
+		return
+	fi
+	if (( $# > 1 )); then
+		printf 'Unexpected emulator argument: %s\n' "$2" >&2
+		return 2
+	fi
+	case "$action" in
+		start) cmd_emulator_start ;;
+		headless) cmd_emulator_headless ;;
+		window) cmd_emulator_window ;;
+		update-browser) cmd_emulator_update_browser ;;
+		stop) cmd_emulator_stop ;;
+		*)
+			printf 'Unknown emulator action: %s. Use start, window, headless, stop, unlock metamask or update-browser.\n' "$action" >&2
+			return 2
+			;;
+	esac
+}
+
+choose_target() {
+	local selection
+	if command -v fzf >/dev/null 2>&1; then
+		selection=$(printf '%s\n' 'Phone' 'Emulator' |
+			fzf --height=7 --layout=reverse --border --prompt='device > ' --header='Mirror which device?') || selection='Quit'
+	else
+		printf '1  Phone\n2  Emulator\n3  Quit\n' >&2
+		printf 'Choose [1-3, Enter = 1]: ' >&2
+		if ! read -r selection; then
+			selection=3
+		fi
+		case "$selection" in
+			''|1) selection='Phone' ;;
+			2) selection='Emulator' ;;
+			*) selection='Quit' ;;
+		esac
+	fi
+	case "$selection" in
+		Phone) printf 'phone\n' ;;
+		Emulator) printf 'emulator\n' ;;
+		*) printf 'quit\n' ;;
+	esac
+}
+
+plain_menu() {
+	local choice
+	cat >&2 <<'EOF'
+1  Start phone automatically
+2  Connect automatically
+3  Enter an explicit IP:PORT
+4  Pair this computer
+5  Show status
+6  Start emulator
+7  Stop emulator
+8  Quit
+EOF
+	printf 'Choose [1-8]: ' >&2
+	read -r choice
+	case "$choice" in
+		1) printf 'start\n' ;;
+		2) printf 'connect\n' ;;
+		3) printf 'explicit\n' ;;
+		4) printf 'pair\n' ;;
+		5) printf 'status\n' ;;
+		6) printf 'emulator-start\n' ;;
+		7) printf 'emulator-stop\n' ;;
+		*) printf 'quit\n' ;;
+	esac
+}
+
+choose_menu_action() {
+	local header selection
+	load_config
+	refresh_addresses
+	header="LAN ${PHONE_LAN_HOST:-?}  |  Tailscale ${PHONE_TAILSCALE_DNS:-?}  |  ADB ${PHONE_PORT:-?}"
+
+	if command -v fzf >/dev/null 2>&1 && [[ -t 0 ]]; then
+		selection=$(printf '%s\n' \
+			'Start phone automatically' \
+			'Connect automatically' \
+			'Enter an explicit IP:PORT' \
+			'Pair this computer' \
+			'Show status' \
+			'Start emulator' \
+			'Stop emulator' \
+			'Quit' |
+			fzf --height=14 --layout=reverse --border --prompt='phone > ' --header="$header") || selection='Quit'
+		case "$selection" in
+			'Start phone automatically') printf 'start\n' ;;
+			'Connect automatically') printf 'connect\n' ;;
+			'Enter an explicit IP:PORT') printf 'explicit\n' ;;
+			'Pair this computer') printf 'pair\n' ;;
+			'Show status') printf 'status\n' ;;
+			'Start emulator') printf 'emulator-start\n' ;;
+			'Stop emulator') printf 'emulator-stop\n' ;;
+			*) printf 'quit\n' ;;
+		esac
+	else
+		plain_menu
+	fi
+}
+
+cmd_menu() {
+	local action serial
+	action="$(choose_menu_action)"
+	case "$action" in
+		start) cmd_start ;;
+		connect) cmd_connect ;;
+		explicit)
+			serial="$(prompt_serial)"
+			cmd_start "$serial"
+			;;
+		pair) cmd_pair ;;
+		status) cmd_status ;;
+		emulator-start) cmd_emulator start ;;
+		emulator-stop) cmd_emulator stop ;;
+		quit) return ;;
+	esac
+}
+
+main() {
+	# Only an interactive terminal can answer; launchers without one keep the phone default.
+	if (( $# == 0 )) && [[ -t 0 ]]; then
+		case "$(choose_target)" in
+			emulator) cmd_emulator start; return ;;
+			quit) return 0 ;;
+		esac
+	fi
+	# Agent commands: a turn, or an agent-browser command, on the emulator or with --phone on the phone.
+	local target=emulator
+	if [[ "${1:-}" == --phone ]]; then
+		target=phone
+		shift
+		if [[ "${1:-}" != turn && "${1:-}" != __turn-body && " $AB_VERBS goto navigate " != *" ${1:-} "* ]]; then
+			printf -- '--phone goes before a turn or a browser command: agent-android --phone open <url>\n' >&2
+			return 2
+		fi
+	fi
+	case "${1:-}" in
+		turn|__turn-body)
+			if [[ "$target" == phone ]]; then
+				select_phone_turn_target || return 1
+			fi
+			if [[ "$1" == turn ]]; then
+				shift
+				cmd_turn "$@"
+			else
+				shift
+				cmd_turn_body "$@"
+			fi
+			return
+			;;
+	esac
+	if [[ -n "${1:-}" && " $AB_VERBS goto navigate " == *" $1 "* ]]; then
+		cmd_ab "$target" "$@"
+		return
+	fi
+	# connect is also a browser command of agent-browser, there with a DevTools port or URL.
+	if [[ "${1:-}" == connect && "${2:-}" =~ ^([0-9]+|(ws|wss|http|https)://.*)$ ]]; then
+		printf 'agent-android connect is a command of the owner and takes the IP:PORT of the phone. The browser is already connected for agents: agent-android open <url>\n' >&2
+		return 2
+	fi
+	local command="${1:-start}"
+	if [[ "$command" == --local || "$command" == --tailscale ]]; then
+		command=start
+	elif (( $# > 0 )); then
+		shift
+	fi
+
+	case "$command" in
+		start|auto|connect)
+			local route=auto explicit=""
+			while (( $# > 0 )); do
+				case "$1" in
+					--local|--tailscale)
+						if [[ "$route" != auto ]]; then
+							printf 'Choose only one connection route: --local or --tailscale.\n' >&2
+							return 2
+						fi
+						route="${1#--}"
+						;;
+					--*) printf 'Unknown connection option: %s\n' "$1" >&2; return 2 ;;
+					*)
+						if [[ -n "$explicit" ]]; then
+							printf 'Unexpected connection argument: %s\n' "$1" >&2
+							return 2
+						fi
+						explicit="$1"
+						;;
+				esac
+				shift
+			done
+			if [[ -n "$explicit" && "$route" != auto ]]; then
+				printf 'Choose an explicit IP:PORT or a route override, not both.\n' >&2
+				return 2
+			fi
+			if [[ "$command" == connect ]]; then
+				cmd_connect "$explicit" "$route"
+			else
+				cmd_start "$explicit" "$route"
+			fi
+			;;
+		__screen-off-helper) turn_screen_off_after_connect "$@" ;;
+		menu) cmd_menu ;;
+		emulator) cmd_emulator "$@" ;;
+		pair) cmd_pair "$@" ;;
+		status) cmd_status ;;
+		forget) cmd_forget ;;
+		help|-h|--help)
+			if [[ "${1:-}" == owner ]]; then usage; else cmd_agent_help; fi
+			;;
+		*)
+			printf 'Unknown command: %s. Agents read: agent-android help. Commands of the owner: agent-android help owner\n' "$command" >&2
+			exit 2
+			;;
+	esac
+}
+
+main "$@"

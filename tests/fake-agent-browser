@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Fake agent-browser for agent-android host tests. State lives in $FAKE_DIR.
+d="$FAKE_DIR"
+printf '%s\n' "$*" >> "$d/ab_calls"
+sess=""
+while [[ "${1:-}" == --* ]]; do
+	case "$1" in
+		--session) sess="$2"; shift 2 ;;
+		--cdp) shift 2 ;;
+		*) shift ;;
+	esac
+done
+case "${1:-} ${2:-}" in
+	"session list")
+		printf '{"success":true,"data":{"sessions":[%s]}}\n' "$(sed 's/.*/"&"/' "$d/ab_sessions" 2>/dev/null | paste -sd,)" ;;
+	"open "*|"tab new")
+		if [ "$1" = open ] && [ -e "$d/ab_tab_gone" ]; then echo "tab_gone: bound tab is gone"; exit 1; fi
+		grep -qx "$sess" "$d/ab_sessions" 2>/dev/null || echo "$sess" >> "$d/ab_sessions"
+		n=$(( $(cat "$d/ab_n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$d/ab_n"
+		echo "TARGET$n" > "$d/ab_target_$sess"; echo "TARGET$n" >> "$d/cdp_targets"
+		[ -e "$d/ab_open_fails" ] && exit 1
+		for a; do u="$a"; done; echo "opened $u" ;;
+	"tab list")
+		printf '{"data":{"tabs":[{"tabId":"t1","active":false,"targetId":"USERTAB"},{"tabId":"t7","active":true,"targetId":"%s"}]}}\n' "$(cat "$d/ab_target_$sess" 2>/dev/null)" ;;
+	"close ")
+		sed -i "/^$sess\$/d" "$d/ab_sessions" 2>/dev/null ;;
+	"eval fail") exit 9 ;;
+	"eval "*) echo evaluated ;;
+esac
+exit 0
