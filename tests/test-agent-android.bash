@@ -87,6 +87,12 @@ case "$1" in
 		;;
 	shell)
 		shift
+		if [[ "$*" == "reboot -p" ]]; then
+			[[ "$MOCK_ADB_MODE" == reboot_refused ]] && exit 1
+			awk -v serial="$serial" '$1 != serial { print }' "$state" > "$state.tmp"
+			/usr/bin/mv "$state.tmp" "$state"
+			exit 0
+		fi
 		if [[ "$*" == *"getprop ro.serialno"* ]]; then
 			id="$MOCK_DEFAULT_ID"
 			while IFS='|' read -r key value; do
@@ -1570,9 +1576,40 @@ test_emulator_stop() {
 	printf 'emulator-5554 device\n10.0.0.2:5555 device\n' > "$MOCK_DEVICES_FILE"
 	run_script emulator stop
 	assert_eq 0 "$LAST_RC" 'stop should shut the emulator down'
-	assert_contains "$MOCK_ADB_SERIAL_LOG" 'emulator-5554|emu kill'
+	# Android powers itself off; emu kill makes the emulator flash a "Snapshots have been disabled"
+	# window on the active workspace.
+	assert_contains "$MOCK_ADB_SERIAL_LOG" 'emulator-5554|shell reboot -p'
+	assert_not_contains "$MOCK_ADB_LOG" 'emu kill'
 	assert_not_contains "$MOCK_DEVICES_FILE" 'emulator-5554'
 	assert_contains "$MOCK_DEVICES_FILE" '10.0.0.2:5555'
+
+	# When Android refuses to power off, the emulator is stopped directly.
+	new_case emulator-stop-falls-back-to-kill
+	export MOCK_ADB_MODE=reboot_refused
+	printf 'emulator-5554 device\n' > "$MOCK_DEVICES_FILE"
+	run_script emulator stop
+	assert_eq 0 "$LAST_RC" 'stop should still shut the emulator down'
+	assert_contains "$MOCK_ADB_SERIAL_LOG" 'emulator-5554|emu kill'
+	assert_contains "$CASE_DIR/stderr" 'did not power off'
+	assert_not_contains "$MOCK_DEVICES_FILE" 'emulator-5554'
+
+	# ADB drops the serial seconds before the emulator process exits; a start in that gap would fail.
+	# Real sleeps: the poll budget must outlast the process's 1 s exit.
+	new_case emulator-stop-waits-for-process
+	export MOCK_FAST_SLEEP=0
+	printf 'emulator-5554 device\n' > "$MOCK_DEVICES_FILE"
+	printf '/home/user/Android/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 -avd daily -port 5554 -no-snapshot -gpu host\n' > "$MOCK_PS_ARGS_FILE"
+	( while /usr/bin/grep -q '^emulator-5554 ' "$MOCK_DEVICES_FILE"; do /usr/bin/sleep 0.1; done
+	  /usr/bin/sleep 1; : > "$MOCK_PS_ARGS_FILE" ) &
+	exit_pid=$!
+	run_script emulator stop
+	assert_eq 0 "$LAST_RC" 'stop should shut the emulator down'
+	if [[ -s "$MOCK_PS_ARGS_FILE" ]]; then
+		kill "$exit_pid" 2>/dev/null || true
+		wait "$exit_pid" 2>/dev/null || true
+		fail 'stop returned while the emulator process still ran'
+	fi
+	wait "$exit_pid" 2>/dev/null || true
 
 	# A start right after stop must not find the mirror's workspace still used.
 	# Real sleeps: the poll budget (6 s) must outlast the mirror's 1 s linger. The fake pgrep lists only
@@ -1659,7 +1696,7 @@ test_menu_emulator_actions() {
 	printf 'emulator-5554 device\n' > "$MOCK_DEVICES_FILE"
 	run_script_input $'7\n' menu
 	assert_eq 0 "$LAST_RC" 'the menu should stop the emulator'
-	assert_contains "$MOCK_ADB_SERIAL_LOG" 'emulator-5554|emu kill'
+	assert_contains "$MOCK_ADB_SERIAL_LOG" 'emulator-5554|shell reboot -p'
 }
 
 test_phone_connect_ignores_emulator() {

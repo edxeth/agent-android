@@ -1602,16 +1602,22 @@ focus_next_empty_workspace() {
 	[[ "$reply" == ok ]]
 }
 
-# Returns 0 when a process runs this AVD with its own window, so a scrcpy mirror would only duplicate it.
-emulator_window_open() {
-	local processes
+# Returns 0 when a process runs this AVD; with "window", only one that has its own window.
+emulator_process_running() {
+	local window_only=0 processes
+	[[ "${1:-}" == window ]] && window_only=1
 	if ! processes=$(ps -ww -eo args= 2>/dev/null); then
 		return 1
 	fi
-	awk -v avd="-avd $EMULATOR_AVD_NAME" -v port="-port $EMULATOR_CONSOLE_PORT" '
+	awk -v avd="-avd $EMULATOR_AVD_NAME" -v port="-port $EMULATOR_CONSOLE_PORT" -v window_only="$window_only" '
 		{ line = " " $0 " " }
-		index(line, " " avd " ") && index(line, " " port " ") && !index(line, " -no-window ") { found = 1 }
+		index(line, " " avd " ") && index(line, " " port " ") && !(window_only && index(line, " -no-window ")) { found = 1 }
 		END { exit found ? 0 : 1 }' <<< "$processes"
+}
+
+# Returns 0 when a process runs this AVD with its own window, so a scrcpy mirror would only duplicate it.
+emulator_window_open() {
+	emulator_process_running window
 }
 
 # Boots the emulator in mode window or headless unless it already runs, prepares the browser DevTools for
@@ -2245,7 +2251,7 @@ cmd_emulator_stop() {
 }
 
 cmd_emulator_stop_locked() {
-	local state adb attempt listed
+	local state adb
 	if ! state=$(emulator_state); then
 		printf 'Could not inspect %s through ADB.\n' "$EMULATOR_SERIAL" >&2
 		return 1
@@ -2262,22 +2268,38 @@ cmd_emulator_stop_locked() {
 			;;
 	esac
 	adb=$(adb_bin) || return 1
+	# Android powers itself off, so it saves its data first. emu kill skips that, and the emulator then
+	# shows "Snapshots have been disabled" as a new window on the active workspace.
+	if run_bounded 15s 1s "$adb" -s "$EMULATOR_SERIAL" shell reboot -p >/dev/null 2>&1 && wait_for_emulator_exit; then
+		wait_for_emulator_mirror_exit
+		printf 'Emulator stopped.\n'
+		return 0
+	fi
+	printf 'Android on %s did not power off; stopping the emulator directly.\n' "$EMULATOR_SERIAL" >&2
 	if ! run_bounded 10s 1s "$adb" -s "$EMULATOR_SERIAL" emu kill >/dev/null 2>&1; then
 		printf 'Could not ask %s to shut down.\n' "$EMULATOR_SERIAL" >&2
 		return 1
 	fi
-	# A new boot fails while the old instance still holds the AVD, so wait until ADB drops it.
+	if ! wait_for_emulator_exit; then
+		printf 'Emulator %s is still running; it may still be shutting down.\n' "$EMULATOR_SERIAL" >&2
+		return 1
+	fi
+	wait_for_emulator_mirror_exit
+	printf 'Emulator stopped.\n'
+}
+
+# A new boot fails while the old instance still holds the AVD. ADB drops the serial seconds before the
+# emulator process exits and closes its windows, so wait for both.
+wait_for_emulator_exit() {
+	local attempt listed
 	for (( attempt = 1; attempt <= EMULATOR_STOP_ATTEMPTS; attempt++ )); do
 		listed=0
 		emulator_listed || listed=$?
-		if (( listed == 1 )); then
-			wait_for_emulator_mirror_exit
-			printf 'Emulator stopped.\n'
+		if (( listed == 1 )) && ! emulator_process_running; then
 			return 0
 		fi
 		run_bounded 2s 1s sleep 1 >/dev/null 2>&1 || true
 	done
-	printf 'Emulator %s is still listed by ADB; it may still be shutting down.\n' "$EMULATOR_SERIAL" >&2
 	return 1
 }
 
