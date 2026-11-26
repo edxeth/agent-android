@@ -88,7 +88,17 @@ case "$1" in
 	shell)
 		shift
 		if [[ "$*" == "reboot -p" ]]; then
-			[[ "$MOCK_ADB_MODE" == reboot_refused ]] && exit 1
+			case "$MOCK_ADB_MODE" in
+				reboot_refused) exit 1 ;;
+				# Android accepts, but before it exits another AVD takes over the serial.
+				reboot_swap) printf 'work\n' > "$MOCK_EMULATOR_AVD_FILE"; exit 0 ;;
+				# The transport drops during the power-off, so adb reports a failure.
+				reboot_drop_fail)
+					awk -v serial="$serial" '$1 != serial { print }' "$state" > "$state.tmp"
+					/usr/bin/mv "$state.tmp" "$state"
+					exit 1
+					;;
+			esac
 			awk -v serial="$serial" '$1 != serial { print }' "$state" > "$state.tmp"
 			/usr/bin/mv "$state.tmp" "$state"
 			exit 0
@@ -170,6 +180,7 @@ case "$1" in
 		case "$2" in
 			avd)
 				name="$MOCK_EMULATOR_AVD"
+				[[ -s "$MOCK_EMULATOR_AVD_FILE" ]] && name="$(cat "$MOCK_EMULATOR_AVD_FILE")"
 				# Models another AVD taking the serial once the DevTools step has read the device sockets.
 				if [[ "$MOCK_EMULATOR_SWAP_AFTER_DEVTOOLS" == 1 && -e "$MOCK_UNIX_READ_FILE" ]]; then
 					name=work
@@ -506,6 +517,7 @@ chmod +x "$MOCK_BIN/emulator"
 cat >"$MOCK_BIN/ps" <<'MOCK'
 #!/usr/bin/bash
 if [[ "$*" == "-ww -eo args=" ]]; then
+	[[ "${MOCK_PS_MODE:-}" == fail ]] && exit 1
 	cat "$MOCK_PS_ARGS_FILE"
 	exit 0
 fi
@@ -566,7 +578,8 @@ new_case() {
 	export MOCK_PS_ARGS_FILE="$CASE_DIR/ps-args"
 	export MOCK_HYPR_WORKSPACES_FILE="$CASE_DIR/hypr-workspaces.json"
 	export MOCK_HYPR_ACTIVE_WORKSPACE=1 MOCK_HYPR_ACTIVE_WINDOWS=1
-	unset MOCK_PGREP_SCRCPY_FILE || true
+	unset MOCK_PGREP_SCRCPY_FILE MOCK_PS_MODE || true
+	export MOCK_EMULATOR_AVD_FILE="$CASE_DIR/avd-name"
 	export MOCK_BOOT_QUERIED_FILE="$CASE_DIR/boot-queried"
 	export MOCK_EMULATOR_LIFETIME=5
 	export MOCK_BOOT_COMPLETED=1
@@ -1630,6 +1643,56 @@ test_emulator_stop() {
 	wait "$mirror_pid" 2>/dev/null || true
 
 	# A stop after the emulator went away by itself still waits for its closing mirror.
+	# A serial that changes hands during the power-off is never killed.
+	new_case emulator-stop-serial-reused
+	export MOCK_ADB_MODE=reboot_swap
+	printf 'emulator-5554 device\n' > "$MOCK_DEVICES_FILE"
+	run_script emulator stop
+	assert_eq 1 "$LAST_RC" 'stop must refuse a serial that another AVD took over'
+	assert_not_contains "$MOCK_ADB_LOG" 'emu kill'
+	assert_contains "$CASE_DIR/stderr" 'now runs AVD work'
+
+	# A transport that drops during the power-off still ends in a confirmed exit.
+	new_case emulator-stop-transport-drops
+	export MOCK_ADB_MODE=reboot_drop_fail MOCK_FAST_SLEEP=0
+	printf 'emulator-5554 device\n' > "$MOCK_DEVICES_FILE"
+	printf '/home/user/Android/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 -avd daily -port 5554 -no-snapshot -gpu host\n' > "$MOCK_PS_ARGS_FILE"
+	( /usr/bin/sleep 1; : > "$MOCK_PS_ARGS_FILE" ) &
+	exit_pid=$!
+	run_script emulator stop
+	still_running=0; [[ -s "$MOCK_PS_ARGS_FILE" ]] && still_running=1
+	kill "$exit_pid" 2>/dev/null || true; wait "$exit_pid" 2>/dev/null || true
+	assert_eq 0 "$still_running" 'stop returned while the emulator process still ran after a dropped transport'
+	assert_eq 0 "$LAST_RC" 'stop should confirm the exit after a dropped transport'
+
+	# The serial can be gone while the process still runs: stop waits for the process.
+	new_case emulator-stop-absent-waits-for-process
+	export MOCK_FAST_SLEEP=0
+	printf '/home/user/Android/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 -avd daily -port 5554 -no-snapshot -gpu host\n' > "$MOCK_PS_ARGS_FILE"
+	( /usr/bin/sleep 1; : > "$MOCK_PS_ARGS_FILE" ) &
+	exit_pid=$!
+	run_script emulator stop
+	still_running=0; [[ -s "$MOCK_PS_ARGS_FILE" ]] && still_running=1
+	kill "$exit_pid" 2>/dev/null || true; wait "$exit_pid" 2>/dev/null || true
+	assert_eq 0 "$still_running" 'stop returned while the process of an absent emulator still ran'
+	assert_eq 0 "$LAST_RC" 'stopping an absent emulator is not an error'
+
+	# Only an emulator program counts: another command with the same words is no emulator.
+	new_case emulator-stop-ignores-lookalike
+	printf 'emulator-5554 device\n' > "$MOCK_DEVICES_FILE"
+	printf '/usr/bin/bash -c watch adb -avd daily -port 5554\n' > "$MOCK_PS_ARGS_FILE"
+	run_script emulator stop
+	assert_eq 0 "$LAST_RC" 'a lookalike command must not block the stop'
+	assert_not_contains "$MOCK_ADB_LOG" 'emu kill'
+
+	# An unreadable process list is no proof that the emulator exited.
+	new_case emulator-stop-ps-fails
+	export MOCK_PS_MODE=fail
+	printf 'emulator-5554 device\n' > "$MOCK_DEVICES_FILE"
+	run_script emulator stop
+	assert_eq 1 "$LAST_RC" 'stop must not claim success without a readable process list'
+	assert_not_contains "$CASE_DIR/stdout" 'Emulator stopped.'
+
 	new_case emulator-stop-absent-waits-for-mirror
 	export MOCK_FAST_SLEEP=0 MOCK_PGREP_SCRCPY_FILE="$CASE_DIR/scrcpy-pids"
 	MOCK_SCRCPY_MODE=linger "$MOCK_BIN/scrcpy" --serial emulator-5554 --no-audio &

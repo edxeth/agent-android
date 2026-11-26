@@ -82,8 +82,12 @@ sleep 1.5; kill -KILL -- -"$(cat "$tmp/fake/pg")" 2>/dev/null; sleep 0.3
 $T turn --wait 20 -- true 2>/dev/null; sleep 3
 check "group KILL ends the turn's command" '[ ! -e "$tmp/fake/first_done" ]'
 reset
-$T turn -- sh -c 'adb -s emulator-5554 shell cmd uimode night yes >/dev/null; sleep 5' 2>/dev/null & w=$!; sleep 1.5
-b=$(pgrep -f "bash .*agent-android __turn-body"); kill -TERM $b; while kill -0 $b 2>/dev/null; do sleep 0.1; done; wait $w 2>/dev/null
+# The command reports its own turn body (AGENT_ANDROID_IN_TURN is target|pid:start|serial), so only this
+# test's turn is signalled; a turn of another suite or of a real agent may run beside it.
+$T turn -- sh -c 'adb -s emulator-5554 shell cmd uimode night yes >/dev/null; printf %s "$AGENT_ANDROID_IN_TURN" > "$FAKE_DIR/in_turn"; sleep 5' 2>/dev/null & w=$!
+for i in $(seq 1 100); do [ -s "$tmp/fake/in_turn" ] && break; sleep 0.05; done
+b=$(cut -d'|' -f2 "$tmp/fake/in_turn"); b=${b%%:*}
+[ -n "$b" ] && kill -TERM "$b"; while [ -n "$b" ] && kill -0 "$b" 2>/dev/null; do sleep 0.1; done; wait $w 2>/dev/null
 check "stopped turn body restores night mode" '[ "$(cat "$tmp/fake/night")" = no ] && [ ! -e "$state_file" ]'
 
 # Requirement: only a real turn runs the internal body.

@@ -1602,16 +1602,18 @@ focus_next_empty_workspace() {
 	[[ "$reply" == ok ]]
 }
 
-# Returns 0 when a process runs this AVD; with "window", only one that has its own window.
+# Returns 0 when an emulator process (the emulator launcher or its qemu-system binary) runs this AVD,
+# 1 when none does, and 2 when the process list cannot be read. With "window", only one with its own window.
 emulator_process_running() {
 	local window_only=0 processes
 	[[ "${1:-}" == window ]] && window_only=1
 	if ! processes=$(ps -ww -eo args= 2>/dev/null); then
-		return 1
+		return 2
 	fi
 	awk -v avd="-avd $EMULATOR_AVD_NAME" -v port="-port $EMULATOR_CONSOLE_PORT" -v window_only="$window_only" '
-		{ line = " " $0 " " }
-		index(line, " " avd " ") && index(line, " " port " ") && !(window_only && index(line, " -no-window ")) { found = 1 }
+		{ program = $1; sub(/.*\//, "", program); line = " " $0 " " }
+		(program == "emulator" || program ~ /^qemu-system-/) &&
+			index(line, " " avd " ") && index(line, " " port " ") && !(window_only && index(line, " -no-window ")) { found = 1 }
 		END { exit found ? 0 : 1 }' <<< "$processes"
 }
 
@@ -2258,6 +2260,11 @@ cmd_emulator_stop_locked() {
 	fi
 	case "$state" in
 		absent)
+			# ADB drops the serial seconds before the emulator process exits.
+			if ! wait_for_emulator_exit; then
+				printf 'Emulator %s left ADB but its process still runs; it may still be shutting down.\n' "$EMULATOR_SERIAL" >&2
+				return 1
+			fi
 			wait_for_emulator_mirror_exit
 			printf 'The emulator is not running.\n'
 			return 0
@@ -2275,11 +2282,24 @@ cmd_emulator_stop_locked() {
 		printf 'Emulator stopped.\n'
 		return 0
 	fi
-	printf 'Android on %s did not power off; stopping the emulator directly.\n' "$EMULATOR_SERIAL" >&2
-	if ! run_bounded 10s 1s "$adb" -s "$EMULATOR_SERIAL" emu kill >/dev/null 2>&1; then
-		printf 'Could not ask %s to shut down.\n' "$EMULATOR_SERIAL" >&2
+	# The serial can change hands while Android shuts down: kill only the AVD that this stop verified.
+	if ! state=$(emulator_state); then
+		printf 'Could not inspect %s through ADB.\n' "$EMULATOR_SERIAL" >&2
 		return 1
 	fi
+	case "$state" in
+		other:*)
+			printf 'Refusing to stop %s: it now runs AVD %s, not %s.\n' "$EMULATOR_SERIAL" "${state#other:}" "$EMULATOR_AVD_NAME" >&2
+			return 1
+			;;
+		running)
+			# A direct stop skips Android's own shutdown, so data that Android has not written yet is lost.
+			printf 'Android on %s did not power off; stopping the emulator directly.\n' "$EMULATOR_SERIAL" >&2
+			if ! run_bounded 10s 1s "$adb" -s "$EMULATOR_SERIAL" emu kill >/dev/null 2>&1; then
+				printf 'Could not ask %s to shut down.\n' "$EMULATOR_SERIAL" >&2
+			fi
+			;;
+	esac
 	if ! wait_for_emulator_exit; then
 		printf 'Emulator %s is still running; it may still be shutting down.\n' "$EMULATOR_SERIAL" >&2
 		return 1
@@ -2290,12 +2310,15 @@ cmd_emulator_stop_locked() {
 
 # A new boot fails while the old instance still holds the AVD. ADB drops the serial seconds before the
 # emulator process exits and closes its windows, so wait for both.
+# An unreadable process list or ADB state counts as still running.
 wait_for_emulator_exit() {
-	local attempt listed
+	local attempt listed process
 	for (( attempt = 1; attempt <= EMULATOR_STOP_ATTEMPTS; attempt++ )); do
 		listed=0
 		emulator_listed || listed=$?
-		if (( listed == 1 )) && ! emulator_process_running; then
+		process=0
+		emulator_process_running || process=$?
+		if (( listed == 1 && process == 1 )); then
 			return 0
 		fi
 		run_bounded 2s 1s sleep 1 >/dev/null 2>&1 || true
