@@ -4,13 +4,13 @@
 # ///
 """Property-based tests for the agent commands of agent-android.
 
-Run:  uv run ~/projects/agent-android/tests/property-tests.py              (about 4 minutes)
+Run:  uv run ~/projects/agent-android/tests/property-tests.py              (about 4 to 5 minutes)
       uv run ~/projects/agent-android/tests/property-tests.py --selftest
       uv run ~/projects/agent-android/tests/property-tests.py addresses    (one rule)
 
-They drive the real script with the fake adb, curl and agent-browser of this folder and a temporary
-HOME, so they touch no device. --selftest runs each rule against a deliberately broken copy of the
-script and passes only when every rule fails there.
+They drive the real script with the fake adb, curl and agent-browser of this folder (rule 4: the fake
+adb, ps, pgrep and sleep in this file) and a temporary HOME, so they touch no device. --selftest runs
+each rule against a deliberately broken copy of the script and passes only when every rule fails there.
 
 Rules:
   1. Addresses: open links the port of every local address with a port, loads 10.0.2.2 as localhost,
@@ -19,6 +19,9 @@ Rules:
      allowed one reaches it unchanged.
   3. Ownership: over sequences of open, close, commands and agents that end, no running agent loses a
      tab or a phone port link, and nothing of an ended agent survives the next open on that device.
+  4. Emulator stop: over generated observations of ADB, the AVD name and ps, stop never sends emu kill to
+     another AVD, succeeds only after a final readable observation without the serial and the daily
+     emulator process, and ends within its poll budget.
 """
 import json
 import os
@@ -401,11 +404,167 @@ class Ownership(RuleBasedStateMachine):
                     agent.end()
 
 
+# ---------------------------------------------------------------------------------------------------
+# Rule 4: emulator stop
+# ---------------------------------------------------------------------------------------------------
+# The model: the world is a list of observations, each held for some polls. Each "adb devices" call moves
+# to the next poll (the last observation then stays), and "emu avd name", ps and "emu kill" see the
+# observation of the latest devices call, so every answer that stop gets is known. reboot -p and emu kill
+# change nothing in the world, except that a transport that drops during reboot -p unlists the serial
+# from then on. sleep returns at once.
+STOP_ADB = r'''#!/usr/bin/env bash
+d="$FAKE_DIR"
+[ "$1" = -s ] && shift 2
+mapfile -t world < "$d/world"
+i=$(< "$d/i")
+case "$1" in
+	start-server) exit 0 ;;
+	devices)
+		i=$((i + 1)); (( i >= ${#world[@]} )) && i=$((${#world[@]} - 1))
+		echo "$i" > "$d/i"
+		read -r listed avd psfail <<< "${world[i]}"
+		[ -e "$d/dropped" ] && listed=0
+		echo "devices $i $listed" >> "$d/log"
+		printf 'List of devices attached\n'
+		[ "$listed" = 1 ] && printf 'emulator-5554\tdevice\n'
+		exit 0 ;;
+	emu)
+		read -r listed avd psfail <<< "${world[i]}"
+		case "$2" in
+			avd) echo "avd $i $avd" >> "$d/log"; printf '%s\r\nOK\r\n' "$avd"; exit 0 ;;
+			kill) echo "kill $i" >> "$d/log"; exit "$(< "$d/kill_rc")" ;;
+		esac
+		exit 0 ;;
+	shell)
+		if [ "$2 $3" = "reboot -p" ]; then
+			mode=$(< "$d/reboot")
+			echo "reboot $i $mode" >> "$d/log"
+			case "$mode" in
+				ok) exit 0 ;;
+				fail) exit 1 ;;
+				drop) touch "$d/dropped"; exit 1 ;;
+			esac
+		fi
+		exit 0 ;;
+esac
+echo "other $*" >> "$d/log"
+exit 0
+'''
+# Only the process listing that stop reads is faked; every other ps call reaches the real ps.
+STOP_PS = r'''#!/usr/bin/env bash
+if [ "$*" = "-ww -eo args=" ]; then
+	d="$FAKE_DIR"
+	mapfile -t world < "$d/world"
+	i=$(< "$d/i"); (( i < 0 )) && i=0
+	read -r listed avd psfail <<< "${world[i]}"
+	if [ "$psfail" = 1 ]; then echo "ps $i fail" >> "$d/log"; exit 1; fi
+	echo "ps $i ok" >> "$d/log"
+	cat "$d/ps_$i"
+	exit 0
+fi
+exec /usr/bin/ps "$@"
+'''
+# No mirror is open, whatever runs on this host; every other pgrep call reaches the real pgrep.
+STOP_PGREP = r'''#!/usr/bin/env bash
+[ "$*" = "-x scrcpy" ] && exit 1
+exec /usr/bin/pgrep "$@"
+'''
+STOP_SLEEP = "#!/usr/bin/env bash\nexit 0\n"
+STOP_ATTEMPTS = 30  # EMULATOR_STOP_ATTEMPTS in the script
+# Process lines with a hand-made verdict: does this line show the emulator of AVD daily on port 5554?
+PS_LINES = [
+    ("/home/u/Android/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 -avd daily -port 5554 -no-snapshot -gpu host", True),
+    ("/home/u/Android/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64-headless -avd daily -port 5554 -no-window", True),
+    ("/home/u/Android/Sdk/emulator/emulator -avd daily -port 5554 -no-snapshot", True),
+    ("emulator -port 5554 -avd daily", True),
+    ("/home/u/Android/Sdk/emulator/emulator -avd work -port 5554", False),
+    ("/home/u/Android/Sdk/emulator/emulator -avd daily -port 5556", False),
+    ("/home/u/Android/Sdk/emulator/emulator -avd daily2 -port 5554", False),
+    ("/usr/bin/bash -c watch adb -avd daily -port 5554", False),
+    ("/usr/bin/scrcpy --serial emulator-5554", False),
+]
+observations = st.fixed_dictionaries({
+    "listed": st.booleans(),
+    "avd": st.sampled_from(["daily", "daily", "work", "daily2"]),
+    "ps": st.lists(st.sampled_from(PS_LINES), max_size=2),
+    "psfail": st.sampled_from([False, False, False, True]),
+    # Polls that the observation lasts: more than the poll budget lets a wait run out before it changes.
+    "hold": st.one_of(st.just(1), st.integers(1, STOP_ATTEMPTS + 10)),
+})
+
+
+def fixed(**o):
+    """An observation with the given values, held for a generated number of polls."""
+    return st.fixed_dictionaries({**{k: st.just(v) for k, v in o.items()}, "hold": st.integers(1, STOP_ATTEMPTS + 10)})
+
+
+# Random lists rarely line up the cases that matter, so most worlds start as the running daily emulator
+# and end in one of them: fully gone, still running, taken over by another AVD, or anything.
+running = fixed(listed=True, avd="daily", ps=[PS_LINES[0]], psfail=False)
+taken_over = fixed(listed=True, avd="work", ps=[PS_LINES[4]], psfail=False)
+ends = st.one_of(fixed(listed=False, avd="daily", ps=[], psfail=False), running, taken_over, observations)
+worlds = st.one_of(
+    st.lists(observations, min_size=1, max_size=8),
+    st.builds(lambda first, xs, end: [first, *xs, end], running, st.lists(observations, max_size=6), ends),
+    # Another AVD takes the serial over while daily shuts down: at once, or around the end of the first
+    # wait (one poll to inspect, STOP_ATTEMPTS polls to wait), where the recheck happens.
+    st.builds(lambda first, hold, end: [{**first, "hold": hold}, end], running,
+              st.sampled_from([1, 2, STOP_ATTEMPTS, STOP_ATTEMPTS + 1, STOP_ATTEMPTS + 2]), taken_over),
+)
+
+
+@given(world=worlds, reboot=st.sampled_from(["ok", "fail", "drop"]), kill_rc=st.sampled_from([0, 1]))
+def emulator_stop(world, reboot, kill_rc):
+    env = ENV
+    env.reset()
+    world = [o for o in world for _ in range(o["hold"])]  # one entry per poll
+    env.write("world", "".join(f"{int(o['listed'])} {o['avd']} {int(o['psfail'])}\n" for o in world))
+    for n, o in enumerate(world):
+        env.write(f"ps_{n}", "".join(line + "\n" for line, _ in o["ps"]))
+    env.write("i", "-1\n")
+    env.write("reboot", reboot + "\n")
+    env.write("kill_rc", f"{kill_rc}\n")
+    try:
+        rc, out = env.run("emulator", "stop")
+    except subprocess.TimeoutExpired:
+        # Requirement 4: stop ends within its poll budget; it never hangs.
+        raise AssertionError(("stop hung", world, reboot, kill_rc))
+    log = [line.split() for line in env.lines("log")]
+    case = (world, reboot, kill_rc, rc, out, log)
+    listed = None  # what the latest devices call showed, with a dropped transport applied
+    for entry in log:
+        if entry[0] == "devices":
+            listed = entry[2] == "1"
+        elif entry[0] == "kill":
+            # Requirement 1: emu kill reaches only a serial that runs AVD daily at that moment, never
+            # another AVD that took the serial over.
+            o = world[int(entry[1])]
+            assert listed and o["avd"] == "daily", ("emu kill to a serial without AVD daily", o, case)
+    devices = [n for n, e in enumerate(log) if e[0] == "devices"]
+    ps = [n for n, e in enumerate(log) if e[0] == "ps"]
+    # Requirement 4: at most two inspections and two waits of EMULATOR_STOP_ATTEMPTS polls each.
+    assert len(devices) <= 2 * (1 + STOP_ATTEMPTS), ("too many adb devices calls", len(devices), case)
+    assert len(ps) <= 2 * STOP_ATTEMPTS, ("too many ps calls", len(ps), case)
+    if rc == 0:
+        assert ps and devices, ("success without observing ADB and ps", case)
+        last_ps = log[ps[-1]]
+        # Requirement 3: an unreadable process list is no proof of exit, so it never ends in success.
+        assert last_ps[2] == "ok", ("success after a failed ps", case)
+        # Requirement 2: success means that the last observation before return showed the serial gone
+        # from ADB and no emulator process of AVD daily in a readable ps.
+        last_dev = log[devices[-1]]
+        assert ps[-1] > devices[-1] and last_ps[1] == last_dev[1], ("success without a final ps", case)
+        assert last_dev[2] == "0", ("success while ADB lists the serial", case)
+        shown = [line for line, daily in world[int(last_ps[1])]["ps"] if daily]
+        assert not shown, ("success while the emulator process runs", shown, case)
+
+
 # Every example starts processes, so no deadline fits. The counts are Hypothesis' defaults (measured:
-# rules 1 and 2 in about 20 s together, rule 3 in about 3 minutes). PBT_EXAMPLES=<n> sets a deeper count
-# for one run by hand.
+# rules 1 and 2 in about 20 s together, rule 3 in about 3 minutes, rule 4 in about 30 s). PBT_EXAMPLES=<n>
+# sets a deeper count for one run by hand.
 DEEP = {"max_examples": int(os.environ["PBT_EXAMPLES"])} if os.environ.get("PBT_EXAMPLES") else {}
-BASE = {"deadline": None, "suppress_health_check": [HealthCheck.too_slow]}
+# One failure per rule: run_rule reports an AssertionError, not a group of several.
+BASE = {"deadline": None, "suppress_health_check": [HealthCheck.too_slow], "report_multiple_bugs": False}
 # Failing examples are kept beside the tests and tried first in the next run.
 NORMAL = settings(database=DirectoryBasedExampleDatabase(os.path.join(HERE, ".hypothesis")), **BASE, **DEEP)
 # --selftest only needs to see a failure on the broken script: it keeps no examples and shrinks none.
@@ -424,6 +583,15 @@ def run_rule(name, script, how):
             assert rc == 0, out
             ENV.snapshot()
             how(command_filter)()
+        elif name == "emulator_stop":
+            for name_, text in (("adb", STOP_ADB), ("ps", STOP_PS), ("pgrep", STOP_PGREP), ("sleep", STOP_SLEEP)):
+                path = os.path.join(ENV.tmp, "bin", name_)
+                with open(path, "w") as f:
+                    f.write(text)
+                os.chmod(path, 0o755)
+                found = shutil.which(name_, path=ENV.env["PATH"])
+                assert found == path, f"{name_} resolves to {found}, not the fake"
+            how(emulator_stop)()
         else:
             run_state_machine_as_test(Ownership, settings=how)
         return None
@@ -439,8 +607,11 @@ BREAKS = {
     "command_filter": ("|auto-connect|namespace|new-tab)", "|auto-connect)"),
     "ownership": ('cat "$AB_STATE_DIR/$name.links" >> "$AB_STATE_DIR/$mine.links"',
                   'while read -r id; do "$(adb_bin)" -s "$ANDROID_SERIAL" reverse --remove "tcp:$id" >/dev/null 2>&1 || true; done < "$AB_STATE_DIR/$name.links"'),
+    # An unreadable process list counts as no emulator process.
+    "emulator_stop": ("if ! processes=$(ps -ww -eo args= 2>/dev/null); then\n\t\treturn 2",
+                      "if ! processes=$(ps -ww -eo args= 2>/dev/null); then\n\t\treturn 1"),
 }
-RULES = ["addresses", "command_filter", "ownership"]
+RULES = ["addresses", "command_filter", "ownership", "emulator_stop"]
 
 
 def main():

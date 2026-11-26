@@ -25,4 +25,4 @@ Run all three after a change. They use fake tools and a temporary home, so they 
 
 - `bash tests/test-agent-android.bash`: phone and emulator flows. Name test functions as arguments to run only those.
 - `bash tests/host-tests.sh`: lock, turns, unlock, the agent commands and the agent guide.
-- `uv run tests/property-tests.py`: generated inputs for addresses, the command filter and tab ownership; about 4 minutes. `--selftest` proves that each rule can fail. `uv` fetches the Hypothesis library into its own cache; nothing is installed into the system Python.
+- `uv run tests/property-tests.py`: generated inputs for addresses, the command filter, tab ownership and emulator stop; about 4 to 5 minutes. `--selftest` proves that each rule can fail. `uv` fetches the Hypothesis library into its own cache; nothing is installed into the system Python.
