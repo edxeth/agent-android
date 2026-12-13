@@ -92,11 +92,17 @@ EMULATOR_WINDOW_ENV=(QT_QPA_PLATFORM=xcb)
 EMULATOR_MIRROR_MAX_SIZE="1024"
 EMULATOR_MIRROR_ARGS=(--window-title "$EMULATOR_WINDOW_TITLE" --max-size "$EMULATOR_MIRROR_MAX_SIZE")
 EMULATOR_MIRROR_LOG_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/agent-android/mirror.log"
-# On this AMD iGPU + NVIDIA laptop, plain -gpu host takes Vulkan from NVIDIA and OpenGL from the AMD
-# iGPU, and QEMU exits during boot. Both APIs therefore run on the AMD iGPU: on the NVIDIA GPU
+# On the owner's AMD iGPU + NVIDIA laptop, plain -gpu host takes Vulkan from NVIDIA and OpenGL from the
+# AMD iGPU, and QEMU exits during boot. Both APIs therefore run on the AMD iGPU there: on the NVIDIA GPU
 # (driver 620.73) the renderer crashed in libnvidia-glcore within 1 to 8 browser launches in each of
 # 4 runs, while the AMD iGPU passed 48 launches and the emulator used about half the host RAM.
-EMULATOR_GPU_ENV=(VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json DRI_PRIME=0)
+# emulator_gpu_env applies this only to a host with both an AMD and an NVIDIA GPU; others use -gpu host
+# with their own drivers. The two folders can be pointed elsewhere for tests.
+GPU_DRM_DIR="${AGENT_ANDROID_DRM_DIR:-/sys/class/drm}"
+GPU_VULKAN_ICD_DIR="${AGENT_ANDROID_VULKAN_ICD_DIR:-/usr/share/vulkan/icd.d}"
+GPU_VENDOR_AMD="0x1002"
+GPU_VENDOR_NVIDIA="0x10de"
+EMULATOR_GPU_ENV=()
 EMULATOR_LAUNCHED_PID=""
 # Set when this run started the emulator with its own window.
 EMULATOR_STARTED_WINDOW=0
@@ -1418,10 +1424,32 @@ emulator_state() {
 	fi
 }
 
+# Sets EMULATOR_GPU_ENV for this host. Only a host with both an AMD and an NVIDIA GPU gets the AMD-only
+# environment (see GPU_DRM_DIR); every other host keeps the default drivers.
+emulator_gpu_env() {
+	local vendor_file vendor amd=0 nvidia=0
+	EMULATOR_GPU_ENV=()
+	for vendor_file in "$GPU_DRM_DIR"/card[0-9]*/device/vendor; do
+		[[ -r "$vendor_file" ]] || continue
+		read -r vendor < "$vendor_file" || continue
+		case "$vendor" in
+			"$GPU_VENDOR_AMD") amd=1 ;;
+			"$GPU_VENDOR_NVIDIA") nvidia=1 ;;
+		esac
+	done
+	(( amd && nvidia )) || return 0
+	if [[ ! -r "$GPU_VULKAN_ICD_DIR/radeon_icd.json" ]]; then
+		printf 'This host has an AMD and an NVIDIA GPU, but no Radeon Vulkan driver (%s), so the emulator may crash on the NVIDIA GPU. Install vulkan-radeon.\n' "$GPU_VULKAN_ICD_DIR/radeon_icd.json" >&2
+		return 0
+	fi
+	EMULATOR_GPU_ENV=(VK_DRIVER_FILES="$GPU_VULKAN_ICD_DIR/radeon_icd.json" DRI_PRIME=0)
+}
+
 # mode is window or headless.
 launch_emulator() {
 	local mode="$1"
 	local emulator state_dir
+	emulator_gpu_env
 	local -a args=("${EMULATOR_ARGS[@]}") env_vars=("${EMULATOR_GPU_ENV[@]}")
 	if [[ "$mode" == headless ]]; then
 		args+=(-no-window)
@@ -1493,8 +1521,14 @@ wait_for_emulator_boot() {
 ensure_emulator_devtools() {
 	local serial="$1"
 	local CDP_FIXED_PORT="$EMULATOR_CDP_PORT" CDP_PACKAGE="$EMULATOR_CDP_PACKAGE" CDP_BROWSER_LABEL="$EMULATOR_CDP_LABEL"
-	local adb attempt sockets state browser_ran=0 fronted=0
+	local adb attempt sockets state browser_ran=0 fronted=0 installed=0
 	adb=$(adb_bin) || return 1
+	# A fresh AVD has no browser yet: waiting for its DevTools would only delay the window.
+	emulator_browser_installed "$serial" || installed=$?
+	if (( installed == 1 )); then
+		printf '%s (%s) is not installed on the emulator; agent-android emulator update-browser installs it.\n' "$CDP_BROWSER_LABEL" "$CDP_PACKAGE" >&2
+		return 1
+	fi
 	for (( attempt = 1; attempt <= EMULATOR_DEVTOOLS_ATTEMPTS; attempt++ )); do
 		if sockets=$(list_cdp_sockets "$serial") && [[ -n "$sockets" ]]; then
 			if ! ensure_cdp_forward "$serial" 1; then
@@ -1531,6 +1565,17 @@ ensure_emulator_devtools() {
 	else
 		printf '%s did not start on the emulator.\n' "$CDP_BROWSER_LABEL" >&2
 	fi
+	return 1
+}
+
+# Returns 0 when the emulator's browser is installed for the user on serial $1, 1 when it is not, and 2
+# when ADB cannot tell. pm prints the matching packages and exits 0 also when none matches.
+emulator_browser_installed() {
+	local adb packages
+	adb=$(adb_bin) || return 2
+	packages=$(run_bounded 10s 1s "$adb" -s "$1" shell pm list packages "$EMULATOR_CDP_PACKAGE" 2>/dev/null) || return 2
+	packages="${packages//$'\r'/}"
+	grep -qxF "package:$EMULATOR_CDP_PACKAGE" <<< "$packages" && return 0
 	return 1
 }
 
@@ -2762,6 +2807,8 @@ select_phone_turn_target() {
 # Updates the emulator's browser from its GitHub releases: the newest full release whose title matches
 # EMULATOR_BROWSER_RELEASE and that carries the APK EMULATOR_BROWSER_APK with a .sha256 file. It installs
 # only a file whose checksum matches, and Android itself refuses an APK that another key signed.
+# On a fresh AVD without the browser it installs it and leaves it closed: its first-run screens hold
+# consent and privacy choices that only the user makes.
 cmd_emulator_update_browser() {
 	local adb releases pick tag apk_url sum_url installed dir want got rc
 	for tool in curl jq sha256sum; do
@@ -2784,14 +2831,24 @@ cmd_emulator_update_browser() {
 }
 
 cmd_emulator_update_browser_locked() {
-	local adb="$1" releases pick tag apk_url sum_url installed dir want got
+	local adb="$1" releases pick tag apk_url sum_url installed="" present=0 dir want got
 	prepare_emulator headless || return 1
-	installed=$(run_bounded 10s 1s "$adb" -s "$EMULATOR_SERIAL" shell dumpsys package "$EMULATOR_CDP_PACKAGE" 2>/dev/null |
-		sed -n 's/^ *versionName=//p' | head -1 | tr -d '\r')
-	if [[ -z "$installed" ]]; then
-		printf '%s (%s) is not installed on the emulator.\n' "$EMULATOR_CDP_LABEL" "$EMULATOR_CDP_PACKAGE" >&2
-		return 1
-	fi
+	emulator_browser_installed "$EMULATOR_SERIAL" || present=$?
+	case "$present" in
+		0)
+			installed=$(run_bounded 10s 1s "$adb" -s "$EMULATOR_SERIAL" shell dumpsys package "$EMULATOR_CDP_PACKAGE" 2>/dev/null |
+				sed -n 's/^ *versionName=//p' | head -1 | tr -d '\r')
+			if [[ -z "$installed" ]]; then
+				printf 'Could not read the version of %s (%s) on the emulator.\n' "$EMULATOR_CDP_LABEL" "$EMULATOR_CDP_PACKAGE" >&2
+				return 1
+			fi
+			;;
+		1) printf '%s (%s) is not installed on the emulator; installing the newest release.\n' "$EMULATOR_CDP_LABEL" "$EMULATOR_CDP_PACKAGE" >&2 ;;
+		*)
+			printf 'Could not list the packages on %s, so it is unknown whether %s is installed.\n' "$EMULATOR_SERIAL" "$EMULATOR_CDP_LABEL" >&2
+			return 1
+			;;
+	esac
 	if ! releases=$(run_bounded 40s 1s curl --silent --fail --max-time 30 "https://api.github.com/repos/$EMULATOR_BROWSER_REPO/releases?per_page=40"); then
 		printf 'Could not read the releases of %s from GitHub.\n' "$EMULATOR_BROWSER_REPO" >&2
 		return 1
@@ -2815,7 +2872,7 @@ cmd_emulator_update_browser_locked() {
 	if ! dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-android-browser.XXXXXX"); then
 		return 1
 	fi
-	printf 'Downloading %s %s (installed: %s)...\n' "$EMULATOR_CDP_LABEL" "${tag#v}" "$installed" >&2
+	printf 'Downloading %s %s (installed: %s)...\n' "$EMULATOR_CDP_LABEL" "${tag#v}" "${installed:-none}" >&2
 	if ! curl --silent --fail --location --max-time 1800 --output "$dir/$EMULATOR_BROWSER_APK" "$apk_url" ||
 		! curl --silent --fail --location --max-time 60 --output "$dir/sum" "$sum_url"; then
 		printf 'Could not download %s %s.\n' "$EMULATOR_CDP_LABEL" "${tag#v}" >&2
@@ -2831,11 +2888,20 @@ cmd_emulator_update_browser_locked() {
 		return 1
 	fi
 	if ! run_bounded 300s 5s "$adb" -s "$EMULATOR_SERIAL" install -r "$dir/$EMULATOR_BROWSER_APK" >/dev/null 2>&1; then
-		printf 'Android refused the new %s; version %s stays installed.\n' "$EMULATOR_CDP_LABEL" "$installed" >&2
+		if [[ -n "$installed" ]]; then
+			printf 'Android refused the new %s; version %s stays installed.\n' "$EMULATOR_CDP_LABEL" "$installed" >&2
+		else
+			printf 'Android refused to install %s %s.\n' "$EMULATOR_CDP_LABEL" "${tag#v}" >&2
+		fi
 		rm -rf "$dir"
 		return 1
 	fi
 	rm -rf "$dir"
+	if [[ -z "$installed" ]]; then
+		# No launch, tap or text: the first-run screens are the user's to finish.
+		printf '%s %s is installed on the emulator and stays closed. Its first-run screens hold consent and privacy choices that only the user makes: the user opens %s in the emulator window (agent-android emulator window) and finishes them; agents get its DevTools only after that.\n' "$EMULATOR_CDP_LABEL" "${tag#v}" "$EMULATOR_CDP_LABEL"
+		return 0
+	fi
 	# An update stops the browser: start it again and renew its DevTools forward.
 	if ! ensure_emulator_devtools "$EMULATOR_SERIAL"; then
 		printf '%s is updated to %s, but its DevTools did not come back. Run: agent-android emulator headless\n' "$EMULATOR_CDP_LABEL" "${tag#v}" >&2

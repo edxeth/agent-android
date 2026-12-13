@@ -1,0 +1,680 @@
+#!/usr/bin/env bash
+# Checks and prepares this computer for agent-android: host tools, KVM, a user-local Android SDK, the
+# daily virtual phone and the links for agent-android and its Pi skill. "check" changes nothing;
+# "apply" does the steps that need no person and stops at those that do. Run it again at any time.
+set -euo pipefail
+
+# The repository that holds this script, also when it is called through a link.
+REPO_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)"
+SETUP_CMD="$REPO_DIR/bin/agent-android-setup"
+# The same, quoted for the shell: every command in a report quotes the paths it names, so it runs as shown.
+SETUP=$(printf '%q' "$SETUP_CMD")
+# The same SDK that agent-android finds without ANDROID_SDK_ROOT or ANDROID_HOME.
+SDK_DIR="$HOME/Android/Sdk"
+# adb and the emulator always use ~/.android; Java SDK tools follow ANDROID_USER_HOME, so every SDK tool
+# that setup runs gets this value, and only that tool.
+ANDROID_USER_DIR="$HOME/.android"
+AVD_HOME="$ANDROID_USER_DIR/avd"
+AVD_NAME="daily"
+KVM_DEVICE="/dev/kvm"
+LOCAL_BIN="$HOME/.local/bin"
+PI_AGENT_DIR="$HOME/.pi/agent"
+STATE_DIR="$HOME/.local/state/agent-android"
+APPLY_LOCK_FILE="$STATE_DIR/setup.lock"
+
+# Android SDK Command-line Tools 24.0 for Linux. Google lists this archive in
+# https://dl.google.com/android/repository/repository2-3.xml (package cmdline-tools;latest) with its size
+# and SHA-1; the SHA-256 was computed from the same download. Both must match.
+CMDLINE_TOOLS_URL="https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip"
+CMDLINE_TOOLS_SIZE="172115615"
+CMDLINE_TOOLS_SHA1="004febf4fc1c08a429c3a8bb9811ce5b48c69652"
+CMDLINE_TOOLS_SHA256="c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3"
+# The Android CLI installs packages without asking and records their licenses itself, so setup installs
+# only after the person accepted this license (accept-license). It covers the command-line tools,
+# emulator, platform-tools and the x86_64 Google Play system image.
+SDK_TERMS_URL="https://developer.android.com/studio/terms"
+SDK_LICENSE_ID="android-sdk-license"
+SDK_LICENSE_HASH="24333f8a63b6825ea9c5514f83c2829b004d1fee"
+SYSTEM_IMAGE_PACKAGE="system-images/android-35/google_apis_playstore/x86_64"
+
+# Commands that setup or agent-android needs, as command:Arch package.
+HOST_TOOLS=(curl:curl unzip:unzip sha1sum:coreutils sha256sum:coreutils timeout:coreutils
+	flock:util-linux setsid:util-linux jq:jq python3:python awk:gawk scrcpy:scrcpy)
+# The ones that the download of the command-line tools needs; python3 moves them in place (publish_new).
+DOWNLOAD_TOOLS=(curl unzip sha1sum sha256sum python3)
+
+# config.ini of the daily phone: a Pixel 8 profile with Android 15 (API 35) and Google Play, 4 cores,
+# 3 GB RAM, 1080x2400 at 420 dpi and 60 Hz, 16 GB data, a 228 MB app heap, a cold boot on every start
+# and the GPU on. These are the values of the owner's daily phone.
+avd_config() {
+	cat <<EOF
+PlayStore.enabled=no
+abi.type=x86_64
+avd.id=<build>
+avd.ini.encoding=UTF-8
+avd.name=<build>
+disk.cachePartition=yes
+disk.cachePartition.size=66MB
+disk.dataPartition.path=<temp>
+disk.dataPartition.size=16G
+disk.systemPartition.size=0
+disk.vendorPartition.size=0
+fastboot.forceChosenSnapshotBoot=no
+fastboot.forceColdBoot=yes
+fastboot.forceFastBoot=no
+firstboot.bootFromDownloadableSnapshot=yes
+firstboot.bootFromLocalSnapshot=yes
+firstboot.saveToLocalSnapshot=yes
+hw.accelerometer=yes
+hw.arc=false
+hw.audioInput=yes
+hw.audioOutput=yes
+hw.battery=yes
+hw.camera.back=emulated
+hw.camera.front=none
+hw.cpu.arch=x86_64
+hw.cpu.ncore=4
+hw.dPad=no
+hw.device.manufacturer=Google
+hw.device.name=pixel_8
+hw.gps=yes
+hw.gpu.enabled=yes
+hw.gpu.mode=auto
+hw.gsmModem=yes
+hw.gyroscope=yes
+hw.initialOrientation=portrait
+hw.keyboard=yes
+hw.lcd.density=420
+hw.lcd.depth=32
+hw.lcd.height=2400
+hw.lcd.vsync=60
+hw.lcd.width=1080
+hw.mainKeys=no
+hw.ramSize=3072
+hw.screen=multi-touch
+hw.sdCard=yes
+hw.sensors.light=yes
+hw.sensors.magnetic_field=yes
+hw.sensors.orientation=yes
+hw.sensors.pressure=yes
+hw.sensors.proximity=yes
+hw.trackBall=no
+hw.useext4=yes
+image.sysdir.1=${SYSTEM_IMAGE_PACKAGE}/
+runtime.network.latency=none
+runtime.network.speed=full
+sdcard.size=512 MB
+showDeviceFrame=yes
+tag.display=Google Play
+tag.id=google_apis_playstore
+target=android-35
+vm.heapSize=228M
+EOF
+}
+
+# The settings that make a phone the daily phone; an existing phone is compared on these only.
+AVD_REQUIRED_KEYS=(abi.type disk.dataPartition.size fastboot.forceColdBoot hw.cpu.ncore hw.gpu.enabled
+	hw.gpu.mode hw.lcd.density hw.lcd.height hw.lcd.vsync hw.lcd.width hw.ramSize image.sysdir.1 tag.id
+	target vm.heapSize)
+
+avd_ini() {
+	printf 'avd.ini.encoding=UTF-8\npath=%s\npath.rel=avd/%s.avd\ntarget=android-35\n' \
+		"$AVD_HOME/$AVD_NAME.avd" "$AVD_NAME"
+}
+
+usage() {
+	cat <<EOF
+Usage:
+  agent-android-setup [check]       Report what is ready and what comes next; changes nothing
+  agent-android-setup apply         Do the steps that need no person; stop at those that do
+  agent-android-setup accept-license
+                                    For the person at a terminal: accept the Android SDK License
+                                    Agreement, which apply needs before it downloads the SDK
+  agent-android-setup help          This text
+
+Each line of a report is: STATUS ITEM DETAIL. STATUS is ok, done (apply did it), todo (apply does it),
+user (a person must act; see Next), wait (waits for an earlier item), warn or note (no action needed),
+or fail. The Next list gives the actions in order.
+
+Exit status: 0 ready, 1 failure, 2 usage, 3 apply has work left (check only), 4 a person must act.
+
+apply installs into $SDK_DIR and $AVD_HOME and links into $LOCAL_BIN and
+$PI_AGENT_DIR/skills. It never replaces a file, link or virtual phone that exists, never edits
+shell startup files or the environment, and never accepts a license or a privacy choice.
+EOF
+}
+
+MODE="check"
+NEXT=()
+NEED_APPLY=0
+NEED_USER=0
+FAILED=0
+STAGING=""
+
+cleanup() {
+	[[ -z "$STAGING" ]] || rm -rf -- "$STAGING"
+}
+trap cleanup EXIT
+
+# Prints ARG quoted for the shell.
+q() { printf '%q' "$1"; }
+
+line() { printf '%-5s %-16s %s\n' "$1" "$2" "$3"; }
+report_ok() { line ok "$1" "$2"; }
+report_done() { line done "$1" "$2"; }
+report_todo() { line todo "$1" "$2"; NEED_APPLY=1; }
+report_wait() { line wait "$1" "waits for: $2"; }
+report_note() { line note "$1" "$2"; }
+report_warn() { line warn "$1" "$2"; }
+# report_user ITEM DETAIL NEXT-ACTION
+report_user() { line user "$1" "$2"; NEXT+=("$3"); NEED_USER=1; }
+# report_fail ITEM DETAIL NEXT-ACTION
+report_fail() { line fail "$1" "$2"; NEXT+=("$3"); FAILED=1; }
+
+# Returns 0 when ITEM may change things now; reports it as todo in check mode.
+may_apply() {
+	if [[ "$MODE" == apply ]]; then
+		return 0
+	fi
+	report_todo "$1" "$2"
+	return 1
+}
+
+on_path() {
+	[[ ":$PATH:" == *":$1:"* ]]
+}
+
+# Prints the value of KEY in the ini FILE, or nothing.
+ini_value() {
+	sed -n "s/^$(sed 's/[.[\*^$/]/\\&/g' <<< "$1")[[:space:]]*=[[:space:]]*//p" "$2" 2>/dev/null | head -n 1 | tr -d '\r' || true
+}
+
+check_platform() {
+	local system machine
+	system=$(uname -s)
+	machine=$(uname -m)
+	if [[ "$system" != Linux || "$machine" != x86_64 ]]; then
+		report_fail platform "$system $machine" "agent-android-setup supports only x86_64 Linux; this computer is $system $machine."
+		return 1
+	fi
+	report_ok platform "Linux x86_64"
+}
+
+# Sets DOWNLOAD_TOOLS_OK.
+check_host_tools() {
+	local entry tool package missing=() packages=()
+	DOWNLOAD_TOOLS_OK=1
+	for entry in "${HOST_TOOLS[@]}"; do
+		tool="${entry%%:*}"
+		package="${entry#*:}"
+		command -v "$tool" >/dev/null 2>&1 && continue
+		missing+=("$tool")
+		[[ " ${packages[*]} " == *" $package "* ]] || packages+=("$package")
+		[[ " ${DOWNLOAD_TOOLS[*]} " != *" $tool "* ]] || DOWNLOAD_TOOLS_OK=0
+	done
+	if (( ${#missing[@]} == 0 )); then
+		report_ok host-tools "all present"
+	else
+		report_user host-tools "missing: ${missing[*]}" "Install packages (needs sudo; the user runs it): sudo pacman -S --needed ${packages[*]}"
+	fi
+	missing=()
+	command -v pi >/dev/null 2>&1 || missing+=(pi)
+	command -v agent-browser >/dev/null 2>&1 || missing+=(agent-browser)
+	if (( ${#missing[@]} == 0 )); then
+		report_ok agent-tools "pi and agent-browser present"
+	else
+		report_user agent-tools "missing: ${missing[*]}" "Install ${missing[*]} so that they are on PATH; agent-android drives the browser through agent-browser."
+	fi
+}
+
+check_kvm() {
+	if [[ ! -e "$KVM_DEVICE" ]]; then
+		report_user kvm "$KVM_DEVICE is missing; the emulator needs hardware acceleration" "Turn on CPU virtualization (Intel VT-x or AMD-V) in the firmware settings and check that lsmod lists kvm_intel or kvm_amd, then rerun: $SETUP"
+	elif [[ ! -r "$KVM_DEVICE" || ! -w "$KVM_DEVICE" ]]; then
+		report_user kvm "$KVM_DEVICE is not readable and writable by $(id -un)" "Add the user to the kvm group (needs sudo; the user runs it): sudo usermod -aG kvm $(printf '%q' "$(id -un)"), then log out and in again and rerun: $SETUP"
+	else
+		report_ok kvm "$KVM_DEVICE is usable"
+	fi
+}
+
+check_path() {
+	if on_path "$LOCAL_BIN"; then
+		report_ok path "$LOCAL_BIN is on PATH"
+	else
+		report_user path "$LOCAL_BIN is not on PATH; agent-android is linked there" "Add $LOCAL_BIN to PATH in the user's shell startup file (setup does not edit it), open a new shell and rerun: $SETUP"
+	fi
+}
+
+# Settings that make agent-android or the emulator use another SDK or phone folder, as NAME:the value
+# that names what setup prepares. ANDROID_SDK_HOME and ANDROID_PREFS_ROOT hold the folder that holds .android.
+ENVIRONMENT_PATHS=("ANDROID_SDK_ROOT:$SDK_DIR" "ANDROID_HOME:$SDK_DIR" "ANDROID_AVD_HOME:$AVD_HOME"
+	"ANDROID_EMULATOR_HOME:$ANDROID_USER_DIR" "ANDROID_SDK_HOME:$HOME" "ANDROID_PREFS_ROOT:$HOME")
+
+# A setting that points elsewhere is the user's to resolve: agent-android would then boot or install into
+# a phone or SDK that setup did not prepare or check. Changes none.
+check_environment() {
+	local entry name want
+	for entry in "${ENVIRONMENT_PATHS[@]}"; do
+		name="${entry%%:*}"
+		want="${entry#*:}"
+		[[ -n "${!name:-}" ]] || continue
+		[[ "$(readlink -m -- "${!name}")" != "$(readlink -m -- "$want")" ]] || continue
+		report_user environment "$name=${!name} makes agent-android or the emulator use it instead of $want, which setup prepares" "Ask the user about $name=$(q "${!name}"): setup prepares and checks only $(q "$want") and does not change the environment. The user unsets $name (or sets it to $(q "$want")) where agent-android runs, then reruns: $SETUP"
+	done
+}
+
+license_accepted() {
+	grep -qx "$SDK_LICENSE_HASH" "$SDK_DIR/licenses/$SDK_LICENSE_ID" 2>/dev/null
+}
+
+# Sets LICENSE_OK. Asked only when something must still be downloaded.
+check_license() {
+	LICENSE_OK=0
+	if license_accepted; then
+		LICENSE_OK=1
+		report_ok sdk-license "$SDK_LICENSE_ID accepted in $SDK_DIR/licenses"
+		return 0
+	fi
+	report_user sdk-license "the Android SDK License Agreement is not accepted; setup downloads nothing from the SDK before" "The user, not an agent, reads $SDK_TERMS_URL and decides. To accept, the user runs in a terminal: $SETUP accept-license"
+}
+
+cmdline_tools_present() {
+	[[ -x "$SDK_DIR/cmdline-tools/latest/bin/android" ]]
+}
+
+# Exit status of publish_new when something is at the destination already.
+PUBLISH_EXISTS=3
+
+# Moves SOURCE to DESTINATION in one step only when nothing is there (renameat2 with RENAME_NOREPLACE), so a
+# file, link or folder that another program puts there meanwhile is never replaced. Status PUBLISH_EXISTS,
+# silently, when something is there; 1 with a message on another error (also when the file system cannot
+# move without replacing).
+publish_new() {
+	EXPECTED_AVD="${3:-}" python3 - "$1" "$2" <<'EOF'
+import ctypes, errno, os, sys
+expected = os.environ["EXPECTED_AVD"]
+def verify_directory():
+    if expected:
+        directory = sys.argv[2][:-4] + ".avd"
+        info = os.stat(directory, follow_symlinks=False)
+        if f"{info.st_dev}:{info.st_ino}" != expected:
+            sys.exit(f"AVD directory changed during registration: {directory}")
+verify_directory()
+libc = ctypes.CDLL(None, use_errno=True)
+AT_FDCWD, RENAME_NOREPLACE = -100, 1
+if libc.renameat2(AT_FDCWD, os.fsencode(sys.argv[1]), AT_FDCWD, os.fsencode(sys.argv[2]), RENAME_NOREPLACE) != 0:
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        sys.exit(3)
+    sys.exit(f"could not move {sys.argv[1]} to {sys.argv[2]}: {os.strerror(err)}")
+verify_directory()
+EOF
+}
+
+# Downloads, verifies and unpacks the command-line tools into $SDK_DIR/cmdline-tools/latest.
+install_cmdline_tools() {
+	local zip size sum rc=0
+	if ! mkdir -p -- "$SDK_DIR/cmdline-tools" || ! STAGING=$(mktemp -d "$SDK_DIR/.agent-android-setup.XXXXXX"); then
+		report_fail cmdline-tools "could not create a folder in $SDK_DIR" "Fix the cause in the message above and rerun: $SETUP apply"
+		return 1
+	fi
+	zip="$STAGING/cmdline-tools.zip"
+	if ! curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 1800 \
+		--output "$zip" "$CMDLINE_TOOLS_URL"; then
+		report_fail cmdline-tools "could not download $CMDLINE_TOOLS_URL" "Check the network connection and rerun: $SETUP apply"
+		return 1
+	fi
+	size=$(stat -c %s "$zip")
+	sum=$(sha1sum "$zip")
+	sum="${sum%% *}"
+	if [[ "$size" != "$CMDLINE_TOOLS_SIZE" || "$sum" != "$CMDLINE_TOOLS_SHA1" ]] ||
+		! sum=$(sha256sum "$zip") || [[ "${sum%% *}" != "$CMDLINE_TOOLS_SHA256" ]]; then
+		report_fail cmdline-tools "the download does not match Google's size and checksums; nothing was installed" "Rerun later: $SETUP apply. If it fails again, report it: the pinned archive in $SETUP_CMD may be gone or replaced."
+		return 1
+	fi
+	if ! unzip -q "$zip" -d "$STAGING/unpacked" || [[ ! -x "$STAGING/unpacked/cmdline-tools/bin/android" ]]; then
+		report_fail cmdline-tools "could not unpack $zip" "Check the free space in $SDK_DIR and rerun: $SETUP apply"
+		return 1
+	fi
+	publish_new "$STAGING/unpacked/cmdline-tools" "$SDK_DIR/cmdline-tools/latest" || rc=$?
+	if (( rc == PUBLISH_EXISTS )); then
+		report_fail cmdline-tools "$SDK_DIR/cmdline-tools/latest appeared during the download; left as it is" "Rerun: $SETUP"
+		return 1
+	elif (( rc )); then
+		report_fail cmdline-tools "could not move the tools to $SDK_DIR/cmdline-tools/latest" "Fix the cause in the message above and rerun: $SETUP apply"
+		return 1
+	fi
+	rm -rf -- "$STAGING"
+	STAGING=""
+}
+
+# Sets CMDLINE_TOOLS_OK.
+check_cmdline_tools() {
+	CMDLINE_TOOLS_OK=0
+	if cmdline_tools_present; then
+		CMDLINE_TOOLS_OK=1
+		report_ok cmdline-tools "$(ini_value Pkg.Revision "$SDK_DIR/cmdline-tools/latest/source.properties" || true) in $SDK_DIR/cmdline-tools/latest"
+		return 0
+	fi
+	if [[ -e "$SDK_DIR/cmdline-tools/latest" || -L "$SDK_DIR/cmdline-tools/latest" ]]; then
+		report_user cmdline-tools "$SDK_DIR/cmdline-tools/latest has no bin/android (Android CLI); setup does not replace it" "Move the old tools aside (the user decides): mv $(q "$SDK_DIR/cmdline-tools/latest") $(q "$SDK_DIR/cmdline-tools/old"), then rerun: $SETUP apply"
+		return 0
+	fi
+	if (( ! DOWNLOAD_TOOLS_OK )); then
+		report_wait cmdline-tools "host-tools (${DOWNLOAD_TOOLS[*]})"
+		return 0
+	fi
+	if (( ! LICENSE_OK )); then
+		report_wait cmdline-tools "sdk-license"
+		return 0
+	fi
+	may_apply cmdline-tools "download Android SDK Command-line Tools 24.0 from dl.google.com and verify it" || return 0
+	install_cmdline_tools || return 0
+	CMDLINE_TOOLS_OK=1
+	report_done cmdline-tools "24.0 in $SDK_DIR/cmdline-tools/latest"
+}
+
+# Prints the SDK packages that are missing, one per line.
+missing_packages() {
+	[[ -x "$SDK_DIR/emulator/emulator" ]] || printf 'emulator\n'
+	# A platform-tools folder with only a link to the system adb also serves the emulator.
+	[[ -x "$SDK_DIR/platform-tools/adb" ]] || printf 'platform-tools\n'
+	[[ -f "$SDK_DIR/$SYSTEM_IMAGE_PACKAGE/system.img" ]] || printf '%s\n' "$SYSTEM_IMAGE_PACKAGE"
+}
+
+# Sets PACKAGES_OK and IMAGE_OK.
+check_packages() {
+	local missing=()
+	mapfile -t missing < <(missing_packages)
+	PACKAGES_OK=0
+	IMAGE_OK=0
+	[[ " ${missing[*]} " == *" $SYSTEM_IMAGE_PACKAGE "* ]] || IMAGE_OK=1
+	if (( ${#missing[@]} == 0 )); then
+		PACKAGES_OK=1
+		report_ok sdk-packages "emulator, platform-tools and $SYSTEM_IMAGE_PACKAGE"
+		return 0
+	fi
+	if (( ! LICENSE_OK )); then
+		report_wait sdk-packages "sdk-license (missing: ${missing[*]})"
+		return 0
+	fi
+	if (( ! CMDLINE_TOOLS_OK )); then
+		report_wait sdk-packages "cmdline-tools (missing: ${missing[*]})"
+		return 0
+	fi
+	if [[ "${AGENT_ANDROID_ALLOW_GOOGLE_UPDATE_ID:-}" != 1 ]]; then
+		report_user sdk-packages "Google's Android CLI can send an installation identifier to Google for update checks even with metrics off." "Ask permission for that update check. Only with consent run: AGENT_ANDROID_ALLOW_GOOGLE_UPDATE_ID=1 $SETUP apply"
+		return 0
+	fi
+	may_apply sdk-packages "install ${missing[*]} (several GB)" || return 0
+	# --no-metrics: the Android CLI sends usage data unless told not to; setup never opts in for the user.
+	if ! ANDROID_USER_HOME="$ANDROID_USER_DIR" "$SDK_DIR/cmdline-tools/latest/bin/android" --no-metrics \
+		--sdk="$SDK_DIR" sdk install "${missing[@]}" < /dev/null >&2; then
+		report_fail sdk-packages "the Android CLI could not install ${missing[*]}" "Read the Android CLI output above, fix its cause (network, free space) and rerun: $SETUP apply"
+		return 0
+	fi
+	mapfile -t missing < <(missing_packages)
+	if (( ${#missing[@]} > 0 )); then
+		report_fail sdk-packages "still missing after the install: ${missing[*]}" "Read the Android CLI output above and rerun: $SETUP apply"
+		[[ " ${missing[*]} " == *" $SYSTEM_IMAGE_PACKAGE "* ]] || IMAGE_OK=1
+		return 0
+	fi
+	PACKAGES_OK=1
+	IMAGE_OK=1
+	report_done sdk-packages "installed emulator, platform-tools and $SYSTEM_IMAGE_PACKAGE as needed"
+}
+
+# Makes LINK a symbolic link to TARGET unless something is at LINK already. Reports as ITEM.
+ensure_link() {
+	local item="$1" target="$2" link="$3"
+	if [[ -L "$link" || -e "$link" ]]; then
+		if [[ -L "$link" && "$(readlink -f -- "$link")" == "$(readlink -f -- "$target")" ]]; then
+			report_ok "$item" "$link -> $target"
+		else
+			report_user "$item" "$link exists and is not a link to $target; setup leaves it" "Look at it (ls -l $(q "$link")). If it is not needed, the user removes it (rm $(q "$link")) and reruns: $SETUP apply"
+		fi
+		return 0
+	fi
+	may_apply "$item" "link $link -> $target" || return 0
+	mkdir -p -- "$(dirname -- "$link")"
+	if ! ln -s -- "$target" "$link"; then
+		report_fail "$item" "could not link $link" "Fix the cause in the ln message above and rerun: $SETUP apply"
+		return 0
+	fi
+	report_done "$item" "$link -> $target"
+}
+
+check_adb() {
+	local found
+	if found=$(command -v adb); then
+		report_ok adb "$found"
+		return 0
+	fi
+	if [[ ! -x "$SDK_DIR/platform-tools/adb" ]]; then
+		report_wait adb "sdk-packages (platform-tools)"
+		return 0
+	fi
+	ensure_link adb "$SDK_DIR/platform-tools/adb" "$LOCAL_BIN/adb"
+}
+
+avd_dir_is_unfinished_setup() {
+	local entries
+	[[ ! -L "$AVD_HOME/$AVD_NAME.avd" ]] || return 1
+	entries=$(cd -- "$AVD_HOME/$AVD_NAME.avd" 2>/dev/null && ls -A) || return 1
+	[[ "$entries" == config.ini ]] && cmp -s <(avd_config) "$AVD_HOME/$AVD_NAME.avd/config.ini"
+}
+
+# Writes the phone in a hidden staging folder and moves it in place, the .ini last: the emulator sees
+# the phone only once it is complete. Neither move replaces anything. A $AVD_NAME.avd that is there already
+# is completed only when it is still setup's own unfinished phone: another program may have put it there
+# after check_avd looked.
+create_avd() {
+	local rc=0
+	mkdir -p -- "$AVD_HOME" && STAGING=$(mktemp -d "$AVD_HOME/.agent-android-setup.XXXXXX") || return 1
+	mkdir -- "$STAGING/$AVD_NAME.avd" && avd_config > "$STAGING/$AVD_NAME.avd/config.ini" &&
+		avd_ini > "$STAGING/$AVD_NAME.ini" || return 1
+	publish_new "$STAGING/$AVD_NAME.avd" "$AVD_HOME/$AVD_NAME.avd" || rc=$?
+	local identity
+	identity=$(stat -c '%d:%i' -- "$AVD_HOME/$AVD_NAME.avd") || return 1
+	if ! avd_dir_is_unfinished_setup; then
+		printf '%s appeared and is not the unfinished phone of setup; setup leaves it.\n' "$AVD_HOME/$AVD_NAME.avd" >&2
+		return 1
+	elif (( rc && rc != PUBLISH_EXISTS )); then
+		return 1
+	fi
+	rc=0
+	publish_new "$STAGING/$AVD_NAME.ini" "$AVD_HOME/$AVD_NAME.ini" "$identity" || rc=$?
+	if (( rc == PUBLISH_EXISTS )); then
+		printf '%s appeared; setup leaves it.\n' "$AVD_HOME/$AVD_NAME.ini" >&2
+	fi
+	(( rc == 0 )) || return 1
+	rm -rf -- "$STAGING"
+	STAGING=""
+}
+
+check_avd() {
+	local ini="$AVD_HOME/$AVD_NAME.ini" dir config key want got differ=()
+	if [[ -e "$ini" ]]; then
+		dir=$(ini_value path "$ini")
+		[[ -d "$dir" ]] || dir="$ANDROID_USER_DIR/$(ini_value path.rel "$ini")"
+		config="$dir/config.ini"
+		if [[ ! -r "$config" ]]; then
+			report_user avd "$ini names no readable config.ini; setup leaves it" "Look at $ini. The user repairs it or moves $ini and its folder aside, then reruns: $SETUP apply"
+			return 0
+		fi
+		for key in "${AVD_REQUIRED_KEYS[@]}"; do
+			want=$(avd_config | ini_value "$key" /dev/stdin)
+			got=$(ini_value "$key" "$config")
+			[[ "$got" == "$want" ]] || differ+=("$key=${got:-<unset>} (daily: $want)")
+		done
+		if (( ${#differ[@]} == 0 )); then
+			report_ok avd "$AVD_NAME in $dir"
+		else
+			report_user avd "$AVD_NAME exists and setup leaves it; it differs from the daily phone in: ${differ[*]}" "Ask the user: $AVD_NAME exists and differs from the daily phone. Agents install and update nothing on it until the user decides. For setup to create the daily phone, the user moves $(q "$ini") and $(q "$dir") aside, then reruns: $SETUP apply"
+		fi
+		return 0
+	fi
+	if [[ -e "$AVD_HOME/$AVD_NAME.avd" || -L "$AVD_HOME/$AVD_NAME.avd" ]] && ! avd_dir_is_unfinished_setup; then
+		report_user avd "$AVD_HOME/$AVD_NAME.avd exists without $AVD_NAME.ini; setup leaves it" "Look at $AVD_HOME/$AVD_NAME.avd. If it holds nothing needed, the user moves it aside (mv $(q "$AVD_HOME/$AVD_NAME.avd") $(q "$AVD_HOME/$AVD_NAME.avd.old")) and reruns: $SETUP apply"
+		return 0
+	fi
+	if (( ! IMAGE_OK )); then
+		report_wait avd "sdk-packages ($SYSTEM_IMAGE_PACKAGE)"
+		return 0
+	fi
+	if ! command -v python3 >/dev/null 2>&1; then
+		report_wait avd "host-tools (python3)"
+		return 0
+	fi
+	may_apply avd "create $AVD_NAME in $AVD_HOME (Android 35 Google Play, 4 cores, 3072 MB, 1080x2400 420 dpi)" || return 0
+	if ! create_avd; then
+		report_fail avd "could not create $AVD_NAME in $AVD_HOME (see the message above); an existing file was left as it is" "Fix the cause and rerun: $SETUP apply"
+		return 0
+	fi
+	report_done avd "$AVD_NAME in $AVD_HOME/$AVD_NAME.avd"
+}
+
+check_links() {
+	ensure_link agent-android "$REPO_DIR/bin/agent-android" "$LOCAL_BIN/agent-android"
+	if [[ ! -d "$PI_AGENT_DIR" ]]; then
+		report_user pi-skill "$PI_AGENT_DIR is missing: Pi has not run for this user" "Install Pi and start it once, then rerun: $SETUP apply"
+		return 0
+	fi
+	ensure_link pi-skill "$REPO_DIR/skills/agent-android" "$PI_AGENT_DIR/skills/agent-android"
+}
+
+check_privacy_notes() {
+	if ! grep -qx -- '--no-metrics' "$HOME/.androidrc" 2>/dev/null; then
+		report_note android-cli "setup runs the Android CLI with --no-metrics. Other runs of android or sdkmanager send usage data to Google unless the user adds a --no-metrics line to ~/.androidrc (the user's choice)."
+	fi
+}
+
+print_next() {
+	local i=1 action
+	if (( NEED_APPLY && ! FAILED )); then
+		NEXT+=("Run: $SETUP apply")
+	fi
+	if (( ${#NEXT[@]} == 0 )); then
+		printf '\nResult: ready. The computer is set up. Next, on the virtual phone (setup does not check these):\n'
+		cat <<EOF
+  1. Check adb devices first. If emulator-5554 is already running, confirm its identity with the
+     owner before using it. A matching name alone does not identify the phone on disk.
+     Run: agent-android emulator headless. Never update an installed browser to verify setup.
+     Only if Brave is missing and the target is confirmed, run: agent-android emulator update-browser
+  2. Brave's first-run screens hold the user's privacy choices; an agent does not answer them.
+     Run: agent-android emulator window, and ask the user to finish Brave's first-run screens in it.
+     Agents stop here until the user says they are done.
+  3. Smoke check: serve a temporary page on loopback with a unique title. Substitute its port below.
+       agent-android open http://localhost:<port>
+       agent-android eval 'document.title'
+       agent-android screenshot <private-output-directory>/android.png
+       agent-android close
+     Pass: the title matches and the screenshot shows the page. Stop the test server.
+     Close the tab even on failure. For troubleshooting read agent-android help
+     and the emulator log ~/.local/state/agent-android/emulator.log.
+EOF
+		return 0
+	fi
+	if (( FAILED )); then
+		printf '\nResult: failed.'
+	elif (( NEED_USER )); then
+		printf '\nResult: a person must act. Agents report the steps that name the user to the user and do not take them.'
+	else
+		printf '\nResult: apply has work left.'
+	fi
+	printf ' Next:\n'
+	for action in "${NEXT[@]}"; do
+		printf '  %d. %s\n' "$i" "$action"
+		i=$((i + 1))
+	done
+}
+
+run_checks() {
+	check_platform || return 0
+	check_host_tools
+	check_kvm
+	check_path
+	check_environment
+	LICENSE_OK=1
+	if ! cmdline_tools_present || [[ -n "$(missing_packages)" ]]; then
+		check_license
+	fi
+	check_cmdline_tools
+	(( ! FAILED )) || return 0
+	check_packages
+	check_adb
+	check_avd
+	check_links
+	check_privacy_notes
+}
+
+cmd_accept_license() {
+	local answer
+	if [[ ! -t 0 || ! -t 1 ]]; then
+		printf 'accept-license asks the person at a terminal; it does not run without one. Agents do not accept licenses: ask the user to run %s accept-license in a terminal.\n' "$SETUP" >&2
+		return 4
+	fi
+	if license_accepted; then
+		printf 'The %s is already accepted in %s.\n' "$SDK_LICENSE_ID" "$SDK_DIR/licenses"
+		return 0
+	fi
+	cat <<EOF
+agent-android-setup downloads the Android SDK Command-line Tools, the Android Emulator, platform-tools
+and the Android 15 (API 35) Google Play system image for x86_64 from Google into $SDK_DIR.
+They are licensed under the Android Software Development Kit License Agreement ($SDK_LICENSE_ID):
+  $SDK_TERMS_URL
+Read it before you answer. Type accept to accept it, anything else to decline.
+EOF
+	printf 'Answer: '
+	IFS= read -r answer || answer=""
+	if [[ "$answer" != accept ]]; then
+		printf 'Not accepted; nothing changed.\n'
+		return 4
+	fi
+	mkdir -p -- "$SDK_DIR/licenses"
+	printf '\n%s' "$SDK_LICENSE_HASH" >> "$SDK_DIR/licenses/$SDK_LICENSE_ID"
+	printf 'Accepted and recorded in %s. Next: %s apply\n' "$SDK_DIR/licenses/$SDK_LICENSE_ID" "$SETUP"
+}
+
+main() {
+	if (( $# > 1 )); then
+		printf 'Unexpected argument: %s. See: agent-android-setup help\n' "$2" >&2
+		return 2
+	fi
+	case "${1:-check}" in
+		check) MODE=check ;;
+		apply) MODE=apply ;;
+		accept-license) cmd_accept_license; return ;;
+		help|-h|--help) usage; return 0 ;;
+		*)
+			printf 'Unknown command: %s. Use check, apply, accept-license or help.\n' "$1" >&2
+			return 2
+			;;
+	esac
+	if [[ "$MODE" == apply ]]; then
+		mkdir -p -- "$STATE_DIR"
+		# The lock is created only where nothing is (noclobber opens with O_EXCL) and then opened for reading
+		# only: an existing file is never truncated, and a link or other file there is the user's.
+		if [[ ! -e "$APPLY_LOCK_FILE" && ! -L "$APPLY_LOCK_FILE" ]]; then
+			( set -o noclobber; : > "$APPLY_LOCK_FILE" ) 2>/dev/null || true
+		fi
+		if [[ -L "$APPLY_LOCK_FILE" || ! -f "$APPLY_LOCK_FILE" ]]; then
+			printf 'apply locks %s, but a link or a file that is not a regular file is there; setup leaves it.\nResult: a person must act. Next:\n  1. Look at it (ls -l %s). If it is not needed, the user removes it (rm %s) and reruns: %s apply\n' \
+				"$APPLY_LOCK_FILE" "$(q "$APPLY_LOCK_FILE")" "$(q "$APPLY_LOCK_FILE")" "$SETUP" >&2
+			return 4
+		fi
+		exec {lock_fd}< "$APPLY_LOCK_FILE"
+		if ! flock -n "$lock_fd"; then
+			printf 'Another agent-android-setup apply is running. Wait for it to end, then rerun: %s apply\n' "$SETUP" >&2
+			return 1
+		fi
+	fi
+	run_checks
+	print_next
+	if (( FAILED )); then return 1; fi
+	if (( NEED_USER )); then return 4; fi
+	if (( NEED_APPLY )); then return 3; fi
+	return 0
+}
+
+main "$@"

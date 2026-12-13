@@ -44,7 +44,13 @@ case "$cmd" in
 	"getprop sys.boot_completed") echo 1 ;;
 	"pidof "*) echo 4242 ;;
 	"cat /proc/net/unix") echo "0000000000000000: 00000002 00000000 00010000 0001 01 32410 @chrome_devtools_remote" ;;
-	"dumpsys package "*) echo "    versionName=$(cat "$d/browser_version" 2>/dev/null || echo 1.0.0)" ;;
+	"pm list packages "*)
+		# pm lists the installed packages that match and exits 0; a fresh AVD has no Brave.
+		[ -e "$d/pm_fails" ] && exit 1
+		[ -e "$d/browser_absent" ] || echo "package:com.brave.browser" ;;
+	"dumpsys package "*)
+		if [ -e "$d/browser_absent" ]; then echo "Unable to find package: $3"
+		else echo "    versionName=$(cat "$d/browser_version" 2>/dev/null || echo 1.0.0)"; fi ;;
 	"getprop ro.serialno") if [ -e "$d/payload_ran" ] && [ -e "$d/serial_changes" ]; then echo other-device; else echo "$serial"; fi ;;
 	"cmd uimode night")
 		[ -e "$d/disconnected" ] && exit 1

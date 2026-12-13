@@ -491,6 +491,25 @@ upd_setup; printf '[%s]' "$(release "Release v1.100.60" false v1.100.60 BraveMon
 out=$($UPD 2>&1); rc=$?
 check "update-browser reports an APK that Android refuses" '[ $rc -ne 0 ] && [[ "$out" == *"refused"* ]]'
 
+# Requirement: on a fresh AVD without Brave, update-browser installs the newest full release after the
+# checksum check, and leaves Brave closed: its first-run screens hold consent and privacy choices that
+# only the user makes, so nothing launches, taps or types in it.
+upd_setup; touch "$tmp/fake/browser_absent"
+printf '[%s]' "$(release "Release v1.100.60" false v1.100.60 BraveMonox64.apk BraveMonox64.apk.sha256)" > "$tmp/fake/releases.json"
+out=$($UPD 2>&1); rc=$?
+check "update-browser installs Brave on a fresh AVD" '[ $rc -eq 0 ] && grep -q "ARGS=-s emulator-5554 install .*BraveMonox64.apk" "$tmp/fake/calls" && grep -q "github.test/v1.100.60/BraveMonox64.apk" "$tmp/fake/curl_calls" && [[ "$out" == *"Brave 1.100.60 is installed"* ]]'
+check "a fresh Brave stays closed for the user's first-run choices" '! grep -Eq "am start|monkey|input " "$tmp/fake/calls" && [[ "$out" == *"agent-android emulator window"* ]]'
+upd_setup; touch "$tmp/fake/browser_absent"
+printf '[%s]' "$(release "Release v1.100.60" false v1.100.60 BraveMonox64.apk BraveMonox64.apk.sha256)" > "$tmp/fake/releases.json"
+printf '%064d  BraveMonox64.apk\n' 0 > "$tmp/fake/download_sum"
+$UPD >/dev/null 2>&1; rc=$?
+check "fresh install with a wrong checksum installs nothing" '[ $rc -ne 0 ] && ! grep -q " install " "$tmp/fake/calls"'
+# Requirement: an unreadable package list is no "not installed": nothing is downloaded or installed.
+upd_setup; touch "$tmp/fake/pm_fails"
+printf '[%s]' "$(release "Release v1.100.60" false v1.100.60 BraveMonox64.apk BraveMonox64.apk.sha256)" > "$tmp/fake/releases.json"
+out=$($UPD 2>&1); rc=$?
+check "update-browser stops when the package list cannot be read" '[ $rc -ne 0 ] && ! grep -q " install " "$tmp/fake/calls" && ! grep -q "github.test" "$tmp/fake/curl_calls" 2>/dev/null'
+
 # Requirement: the unlock types into MetaMask's focused field through stdin and confirms on readable screens.
 reset
 out=$($S unlock metamask 2>&1); rc=$?

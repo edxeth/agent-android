@@ -159,10 +159,15 @@ case "$1" in
 			printf '%s\r\n' "$MOCK_BOOT_COMPLETED"
 			exit 0
 		fi
+		if [[ "$*" == "pm list packages com.brave.browser" ]]; then
+			# A fresh AVD has no Brave yet; pm lists only the packages that match and exits 0.
+			[[ "$MOCK_EMULATOR_BROWSER_MODE" == uninstalled ]] || printf 'package:com.brave.browser\n'
+			exit 0
+		fi
 		if [[ "$*" == *"pidof com.brave.browser"* ]]; then
 			case "$MOCK_EMULATOR_BROWSER_MODE" in
 				running) printf '1849\n'; exit 0 ;;
-				absent) exit 1 ;;
+				absent|uninstalled) exit 1 ;;
 				late)
 					[[ -e "$MOCK_EMULATOR_BROWSER_RUNNING_FILE" ]] || exit 1
 					printf '1849\n'
@@ -586,6 +591,9 @@ new_case() {
 	export MOCK_EMULATOR_BROWSER_MODE=running
 	export MOCK_EMULATOR_BROWSER_RUNNING_FILE="$CASE_DIR/browser-running"
 	export ANDROID_SDK_ROOT="$CASE_DIR/sdk"
+	# The GPUs and Vulkan drivers that the emulator launch looks at; a case adds them with fake_gpus.
+	export AGENT_ANDROID_DRM_DIR="$CASE_DIR/drm" AGENT_ANDROID_VULKAN_ICD_DIR="$CASE_DIR/icd"
+	mkdir -p "$AGENT_ANDROID_DRM_DIR" "$AGENT_ANDROID_VULKAN_ICD_DIR"
 	export XDG_STATE_HOME="$CASE_DIR/state"
 	# The emulator lock and the MetaMask password file live under HOME and XDG_DATA_HOME: keep both inside the case.
 	export HOME="$CASE_DIR/home"
@@ -671,6 +679,22 @@ run_script_tty() {
 enable_emulator_cdp() {
 	printf 'localabstract:chrome_devtools_remote|com.brave.browser\n' > "$MOCK_CDP_MAP_FILE"
 	printf '000000000000 00000002 00000000 0001 01 12345 @chrome_devtools_remote\n' > "$MOCK_UNIX_FILE"
+}
+
+# fake_gpus VENDOR_ID... [-- ICD_FILE...]: the PCI vendors of the host's GPUs and its Vulkan driver files.
+fake_gpus() {
+	local n=0
+	while (( $# > 0 )) && [[ "$1" != -- ]]; do
+		mkdir -p "$AGENT_ANDROID_DRM_DIR/card$n/device"
+		printf '%s\n' "$1" > "$AGENT_ANDROID_DRM_DIR/card$n/device/vendor"
+		n=$((n + 1))
+		shift
+	done
+	(( $# > 0 )) && shift
+	while (( $# > 0 )); do
+		printf '{}\n' > "$AGENT_ANDROID_VULKAN_ICD_DIR/$1"
+		shift
+	done
 }
 
 stop_mock_emulator() {
@@ -1316,13 +1340,15 @@ test_emulator_boot_opens_window() {
 	# With a MetaMask password on file, the boot must still leave MetaMask closed.
 	mkdir -p "$XDG_DATA_HOME/android-wallets"
 	printf 'PASSWORD=Fake.pass-1\n' > "$XDG_DATA_HOME/android-wallets/emulator-test-wallets.txt"
+	# The owner's laptop: an NVIDIA GPU (0x10de) beside the AMD iGPU (0x1002), with both Vulkan drivers.
+	fake_gpus 0x10de 0x1002 -- nvidia_icd.json radeon_icd.json
 	run_script emulator
 	stop_mock_emulator
 	assert_eq 0 "$LAST_RC" 'emulator start should boot the emulator with its window'
 	assert_contains "$MOCK_EMULATOR_LOG" 'args=-avd daily -port 5554 -no-snapshot -no-audio -no-boot-anim -gpu host'
 	assert_not_contains "$MOCK_EMULATOR_LOG" '-no-window'
 	# Both Vulkan and OpenGL run on the AMD iGPU: the NVIDIA renderer crashed within a few browser launches.
-	assert_contains "$MOCK_EMULATOR_LOG" 'gpu_env=/usr/share/vulkan/icd.d/radeon_icd.json|0'
+	assert_contains "$MOCK_EMULATOR_LOG" "gpu_env=$AGENT_ANDROID_VULKAN_ICD_DIR/radeon_icd.json|0"
 	# The emulator's Qt window needs XWayland on a Wayland session.
 	grep -qx 'qt=xcb' "$MOCK_EMULATOR_LOG" || fail 'the emulator window must use the xcb platform'
 	# A private session and no terminal streams keep the emulator alive after the wrapper and its terminal exit.
@@ -1345,6 +1371,57 @@ test_emulator_boot_opens_window() {
 	assert_contains "$CASE_DIR/stderr" 'Closing it shuts the emulator down'
 	[[ ! -e "$XDG_CONFIG_HOME/agent-android/config" ]] || fail 'emulator start must not write the phone configuration'
 	assert_empty "$MOCK_FORBIDDEN_LOG"
+}
+
+# Requirement: the AMD-iGPU workaround applies only to a host with both an AMD and an NVIDIA GPU and the
+# Radeon Vulkan driver; any other host launches the emulator with plain -gpu host and its own drivers.
+test_emulator_gpu_env_by_hardware() {
+	local hardware
+	for hardware in 'intel:0x8086 -- intel_icd.json' 'amd:0x1002 -- radeon_icd.json' \
+		'nvidia:0x10de -- nvidia_icd.json' 'intel-nvidia:0x8086 0x10de -- intel_icd.json nvidia_icd.json' \
+		'amd-nvidia-no-radeon:0x10de 0x1002 -- nvidia_icd.json'; do
+		new_case "emulator-gpu-${hardware%%:*}"
+		enable_emulator_cdp
+		# shellcheck disable=SC2086
+		fake_gpus ${hardware#*:}
+		run_script emulator headless
+		stop_mock_emulator
+		assert_eq 0 "$LAST_RC" "the emulator should boot on ${hardware%%:*} hardware"
+		grep -qx 'gpu_env=|' "$MOCK_EMULATOR_LOG" || fail "no GPU override expected on ${hardware%%:*} hardware: $(cat "$MOCK_EMULATOR_LOG")"
+		assert_contains "$MOCK_EMULATOR_LOG" '-gpu host'
+	done
+	# Without the Radeon driver the owner's crash returns, so the launch names the missing driver.
+	assert_contains "$CASE_DIR/stderr" 'radeon_icd.json'
+}
+
+# Requirement: on a fresh AVD without Brave, the emulator still shows in a window for the user's setup:
+# no wait for DevTools, no browser launch, and the hint to install Brave.
+test_emulator_window_without_browser() {
+	new_case emulator-window-no-browser-off
+	export MOCK_EMULATOR_BROWSER_MODE=uninstalled MOCK_FAST_SLEEP=0
+	start_time="$(/usr/bin/date +%s)"
+	run_script emulator window
+	end_time="$(/usr/bin/date +%s)"
+	stop_mock_emulator
+	assert_eq 0 "$LAST_RC" 'emulator window must boot a fresh AVD without Brave'
+	assert_contains "$MOCK_EMULATOR_LOG" 'qt=xcb'
+	assert_contains "$CASE_DIR/stderr" 'Brave (com.brave.browser) is not installed on the emulator; agent-android emulator update-browser installs it.'
+	assert_contains "$CASE_DIR/stderr" 'runs in its own window'
+	assert_empty "$MOCK_AM_START_LOG"
+	(( end_time - start_time < 15 )) || fail "emulator window waited $((end_time - start_time)) s for a browser that is not installed"
+
+	new_case emulator-window-no-browser-mirror
+	export MOCK_EMULATOR_BROWSER_MODE=uninstalled MOCK_SCRCPY_MODE=long
+	export MOCK_PGREP_SCRCPY_FILE="$CASE_DIR/pgrep-scrcpy"
+	: > "$MOCK_PGREP_SCRCPY_FILE"
+	printf 'emulator-5554 device\n' > "$MOCK_DEVICES_FILE"
+	printf '/x/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64-headless -avd daily -port 5554 -no-window\n' > "$MOCK_PS_ARGS_FILE"
+	run_script emulator window
+	/usr/bin/kill "$(sed -n 's/^pid=//p' "$MOCK_SCRCPY_LOG" | head -1)" 2>/dev/null || true
+	assert_eq 0 "$LAST_RC" 'a headless emulator without Brave must still be mirrored'
+	assert_contains "$MOCK_SCRCPY_LOG" 'args=--serial emulator-5554 '
+	assert_contains "$CASE_DIR/stderr" 'is not installed on the emulator'
+	assert_empty "$MOCK_AM_START_LOG"
 }
 
 test_emulator_window_opens_on_next_empty_workspace() {
@@ -1809,6 +1886,8 @@ run_all_tests() {
 	test_bounded_adb_and_hyprland_failures
 	test_emulator_boot_opens_window
 	test_emulator_window_opens_on_next_empty_workspace
+	test_emulator_gpu_env_by_hardware
+	test_emulator_window_without_browser
 	test_emulator_headless_boot
 	test_emulator_window_already_open
 	test_emulator_reuses_running_instance
