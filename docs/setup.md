@@ -8,12 +8,12 @@ Setup targets Omarchy on x86_64 Linux. The package suggestions use `pacman`. Set
 
 | Requirement | What setup checks |
 |---|---|
-| Hardware acceleration | Your user can read and write `/dev/kvm`. This check does not boot the emulator. |
-| Agent tools | Both `pi` and `agent-browser` are on `PATH`. Pi has created `~/.pi/agent`. Setup does not check the browser tool's version. |
-| Command directory | `~/.local/bin` is on `PATH`. Setup does not edit shell startup files. |
+| Hardware acceleration | Your user can read and write `/dev/kvm`. |
+| Agent tools | Both `pi` and `agent-browser` are on `PATH`. Pi has created `~/.pi/agent`. |
+| Command directory | `~/.local/bin` is on `PATH`. |
 | Arch packages | Setup checks commands supplied by `curl`, `unzip`, `coreutils`, `util-linux`, `jq`, `python`, `gawk`, and `scrcpy`. |
 
-Setup requires `scrcpy` even if you plan to run without a window. You do not need to install `adb` separately. The script runs under Bash. It needs a filesystem that supports Linux's `RENAME_NOREPLACE` flag to install new tools and devices.
+Setup requires `scrcpy` even if you plan to run without a window. The script runs under Bash. It needs a filesystem that supports Linux's `RENAME_NOREPLACE` flag to install new tools and devices.
 
 ## Commands
 
@@ -41,8 +41,6 @@ For `check` and `apply`, exit code `0` means the host checks passed. It does not
 
 ## Files and paths
 
-You do not need an existing `~/Android` directory. Setup creates the directories it needs.
-
 | Path | Contents |
 |---|---|
 | `~/Android/Sdk` | Android command-line tools, emulator, platform tools, and Android 15 Google Play system image for x86_64. Downloads take several GB. |
@@ -52,7 +50,7 @@ You do not need an existing `~/Android` directory. Setup creates the directories
 | `~/.local/bin/agent-android` | Link to `bin/agent-android` in the checkout. |
 | `~/.pi/agent/skills/agent-android` | Link to `skills/agent-android` in the checkout. |
 
-The default profile has 4 virtual CPUs, 3072 MB of RAM, a 16 GB data partition, and a 1080 × 2400 display at 420 dpi and 60 Hz. The emulator uses hardware graphics and skips snapshots, audio, and the boot animation. These are device settings, not minimum host requirements. Setup does not copy accounts, wallets, or app data. It does not remove system apps.
+The default profile has 4 virtual CPUs, 3072 MB of RAM, a 16 GB data partition, and a 1080 × 2400 display at 420 dpi and 60 Hz. The emulator uses hardware graphics and skips snapshots, audio, and the boot animation.
 
 Setup reports conflicting links and incompatible `daily` configurations instead of replacing them. It also reports a conflict if these variables point elsewhere. None needs to be set.
 
@@ -63,4 +61,4 @@ Setup reports conflicting links and incompatible `daily` configurations instead 
 | `ANDROID_EMULATOR_HOME` | `~/.android` |
 | `ANDROID_SDK_HOME`, `ANDROID_PREFS_ROOT` | Your home directory |
 
-Setup sets `ANDROID_USER_HOME` to `~/.android` for the Android CLI it runs. It does not change your shell environment.
+Setup sets `ANDROID_USER_HOME` to `~/.android` for the Android CLI it runs.
