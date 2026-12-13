@@ -1,37 +1,35 @@
 # agent-android
 
-`agent-android` is one Bash script that runs Android for people and agents on this computer: the `daily` emulator and the owner's phone. It boots, shows and stops the emulator, mirrors the phone with scrcpy, and lets agents check web pages in the Android browser in turns. `agent-android help owner` lists the commands; `agent-android help` is the guide for agents.
+Use Pi and `agent-browser` to test web apps in Brave on an Android emulator. Each agent gets a browser tab. Agents take turns when they need the screen. You can also connect a physical phone.
 
-The Android SDK, the virtual phone and its apps are described in `~/Android/README.md`.
+## Install with Pi
 
-## Layout
+Use an x86_64 Omarchy laptop with hardware virtualization enabled. Install Pi and `agent-browser` first. Keep the checkout in place because setup links the command and Pi skill to it.
 
-| Path | Contents |
-|---|---|
-| `bin/agent-android` | The script. `~/.local/bin/agent-android` is a link to it. |
-| `tests/` | Three test suites with fake `adb`, `agent-browser` and `curl`. |
-| `skills/agent-android/SKILL.md` | The Pi skill that sends agents to `agent-android help`. `~/.pi/agent/skills/agent-android` is a link to its folder. |
+You do not need to create `~/Android` or install `adb` yourself. Setup checks for `scrcpy` and other [host requirements](docs/setup.md#requirements). It downloads several GB of Android tools and the system image on a fresh machine.
 
-## Install with Pi on Omarchy (x86_64)
-
-Keep this checkout in place: setup links the command and Pi skill here. With Pi and `agent-browser` installed, open Pi in the checkout and ask:
+Open Pi in the checkout and ask:
 
 > Set up agent-android for web testing. Follow README.md and finish with a screenshot of a local test page. Ask me only when you need permission or a decision.
 
 ### Instructions for the agent
 
-1. Run `bin/agent-android-setup check` (read-only), then `bin/agent-android-setup apply` for routine steps. Rerun after each blocker. Never run setup as root. Ask before privileged changes. Leave conflicting files and existing virtual phones alone.
-2. Follow the report’s **Next** steps. Only the owner may accept the SDK license. Separately, ask before allowing the Android CLI to send an installation identifier to Google for update checks. Use the command in the report only with permission. The SDK and image download several GB into `~/Android/Sdk`.
-3. Exit 0 means the host is ready, not that web automation works. Exit 3 means apply is needed, 4 needs a person, 1 means failure and 2 means invalid arguments. On a fresh setup, run `agent-android help`, then follow the browser and local page checks in the report. Leave Brave’s privacy choices to the owner. Do not update an existing browser merely to verify setup.
-4. Report the observed title and screenshot path, or the exact blocker. Stop the temporary server and close the test tab even on failure. Leave the emulator running unless asked to stop it.
+1. Run `bin/agent-android-setup check` without root privileges. Read the [setup report](docs/setup.md#reports). Ask the owner to resolve conflicting paths and run any privileged commands.
+2. Run `bin/agent-android-setup apply` as the same user. Follow the **Next** steps and rerun after each blocker. Only the owner may run `bin/agent-android-setup accept-license`. Ask separately before allowing the Android CLI to send an installation identifier to Google.
+3. Once the host is ready, run `agent-android help` and `adb devices`. If `emulator-5554` is already running, confirm its identity with the owner before using it.
+4. Run `agent-android emulator headless`. If Brave is missing and the target is confirmed, run `agent-android emulator update-browser`. Do not update an installed browser to verify setup.
+5. If Brave needs first-run choices, run `agent-android emulator window`. Wait for the owner to finish those screens.
+6. Follow the local page check in the setup report. Verify the page title and inspect the screenshot. Report the title and screenshot path or the exact blocker. Even on failure, close the test tab and stop the temporary server. Leave the emulator running unless asked to stop it.
 
-The emulator uses Android 15 (Google Play, x86_64), 4 virtual CPUs, 3072 MB RAM and a 1080 × 2400 display at 420 dpi. It uses hardware graphics and skips snapshots, audio and the boot animation. These are the original laptop’s settings, not measured minimums. Setup does not copy accounts, wallets or app data, or remove system apps.
+For regular use, see the [command reference](docs/commands.md). Run `agent-android help owner` for device commands.
 
 ## Tests
 
-Run all four after a change. They use fake tools and a temporary home, so they touch no device. Each tests `bin/agent-android` in this repository; `AGENT_ANDROID_SCRIPT=PATH` tests another copy.
+Run these commands after changes under `bin/`. The suites use fake tools and a temporary home. They do not touch a device.
 
-- `bash tests/test-agent-android-setup.bash`: setup, consent gates and reruns. Requires `zip` and `unzip`.
-- `bash tests/test-agent-android.bash`: phone and emulator flows. Name test functions as arguments to run only those.
-- `bash tests/host-tests.sh`: lock, turns, unlock, the agent commands and the agent guide.
-- `uv run tests/property-tests.py`: generated inputs for addresses, the command filter, tab ownership and emulator stop; about 4 to 5 minutes. `--selftest` proves that each rule can fail. `uv` fetches the Hypothesis library into its own cache; nothing is installed into the system Python.
+- `bash tests/test-agent-android-setup.bash` checks setup, consent, and reruns. It needs `zip`, `unzip`, and `script`. Set `AGENT_ANDROID_SETUP_SCRIPT` to test another installer.
+- `bash tests/test-agent-android.bash` checks phone and emulator flows. Pass test function names to run selected cases.
+- `bash tests/host-tests.sh` checks locks, turns, browser commands, wallet unlock, and the agent guide. It also uses Perl.
+- `uv run tests/property-tests.py` checks generated inputs for addresses, command filtering, tab ownership, and emulator shutdown. Pass `addresses`, `command_filter`, `ownership`, or `emulator_stop` to select a rule. Add `--selftest` to check that the rules catch deliberate faults. `uv` fetches Hypothesis in an isolated environment.
+
+Set `AGENT_ANDROID_SCRIPT` to test another copy of `bin/agent-android` in the runtime suites.
