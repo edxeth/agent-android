@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-13
+
 ### New Features
 
 - **Pi-guided setup on Omarchy**: Pi helps you install the Android SDK, create an Android 15 emulator, and set up Brave on x86_64 Omarchy. See [Install with Pi](README.md#install-with-pi).
