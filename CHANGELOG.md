@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
 ### Added
 
 - Added `agent-android emulator restart-browser` for a browser that refuses new tabs. It closes the caller's own tabs first and refuses while another agent has a tab open ([#2](https://github.com/edxeth/agent-android/issues/2)).
