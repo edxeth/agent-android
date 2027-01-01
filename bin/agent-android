@@ -156,6 +156,9 @@ Usage:
   agent-android emulator unlock metamask
                                       Restart MetaMask on the emulator and unlock it
   agent-android emulator update-browser Install the newest release of the emulator's browser, after a checksum check
+  agent-android emulator restart-browser
+                                      Restart the emulator's browser when it refuses new tabs; refuses while
+                                      another agent has a tab open
 
 For agents (agent-android help has their guide); --phone after agent-android means the connected phone:
   agent-android [--phone] COMMAND      Run an agent-browser command (open, screenshot, eval, click, close, ...) on
@@ -1521,7 +1524,7 @@ wait_for_emulator_boot() {
 ensure_emulator_devtools() {
 	local serial="$1"
 	local CDP_FIXED_PORT="$EMULATOR_CDP_PORT" CDP_PACKAGE="$EMULATOR_CDP_PACKAGE" CDP_BROWSER_LABEL="$EMULATOR_CDP_LABEL"
-	local adb attempt sockets state browser_ran=0 fronted=0 installed=0
+	local adb attempt sockets state browser_ran=0 fronted=0 installed=0 listed
 	adb=$(adb_bin) || return 1
 	# A fresh AVD has no browser yet: waiting for its DevTools would only delay the window.
 	emulator_browser_installed "$serial" || installed=$?
@@ -1530,6 +1533,14 @@ ensure_emulator_devtools() {
 		return 1
 	fi
 	for (( attempt = 1; attempt <= EMULATOR_DEVTOOLS_ATTEMPTS; attempt++ )); do
+		# The emulator can crash while its browser starts (seen as a GLX error in its log), and every
+		# further question to it then runs into its time limit: stop as soon as ADB no longer lists it.
+		listed=0
+		emulator_listed || listed=$?
+		if (( listed == 1 )); then
+			printf 'The emulator left ADB while %s started; it may have crashed (log: %s). Boot it again: agent-android emulator headless\n' "$CDP_BROWSER_LABEL" "$EMULATOR_LOG_FILE" >&2
+			return 1
+		fi
 		if sockets=$(list_cdp_sockets "$serial") && [[ -n "$sockets" ]]; then
 			if ! ensure_cdp_forward "$serial" 1; then
 				# Android freezes a browser left in the background, and a frozen browser keeps its socket
@@ -2238,7 +2249,8 @@ cmd_emulator_window() {
 
 # Prints how an agent checks a web page on the emulator. Agents read it before their first Android command.
 cmd_agent_help() {
-	cat <<'EOF'
+	# Unquoted, for the turn limit below: keep $, ` and \ out of the text.
+	cat <<EOF
 Check a web page on Android. It runs on the emulator; put --phone after agent-android for the
 user's phone, only when the user asked for the phone.
 
@@ -2254,6 +2266,10 @@ touch, a system setting): adb targets that device inside the turn, and the turn 
 and rotation back.
   agent-android turn -- sh -c 'agent-android front && adb shell input tap <x> <y> && agent-android screenshot <file>'
 The first tap after a tab comes to the front is often lost: use click unless the check is about touch.
+Video: record start <file> and record stop work as in agent-browser. Keep the whole recording inside
+one turn: outside a turn, record start gives the screen back as soon as it returns, and another agent
+can bring its tab to the front while you record. A turn ends after $EMULATOR_TURN_MAX s unless --max is higher.
+  agent-android turn --max 300 -- sh -c 'agent-android record start <file>.mp4; <steps>; agent-android record stop'
 When the user wants to watch: agent-android emulator window
 On the phone, use adb only inside a turn: the phone's name stays private.
 The owner's commands (mirror, pair, start and stop the emulator): agent-android help owner
@@ -2450,6 +2466,52 @@ ab_other_live_agent() {
 		fi
 	done
 	return 1
+}
+
+# Succeeds when another agent whose process still runs has a tab in the browser of target $1 (port $2);
+# $3 is the caller's session name. An agent whose open failed has a record but no tab, and does not count.
+ab_other_agent_has_tab() {
+	local owner name
+	for owner in "$AB_STATE_DIR"/pi-"${1:0:1}"-*.owner; do
+		[[ -f "$owner" ]] || continue
+		name="${owner##*/}"
+		name="${name%.owner}"
+		[[ "$name" != "$3" ]] || continue
+		ab_process_alive "$(< "$owner")" || continue
+		ab_own_tab_alive "$2" "$AB_STATE_DIR/$name" && return 0
+	done
+	return 1
+}
+
+# Prints how many tasks on the device with serial $1 hold an activity of package $2: a browser keeps one
+# task per window. Fails when the activity list cannot be read or shows no such task.
+package_task_count() {
+	local serial="$1" package="$2" adb dump count
+	adb=$(adb_bin) || return 1
+	dump=$(run_bounded 5s 1s "$adb" -s "$serial" shell dumpsys activity activities 2>/dev/null) || return 1
+	count=$(grep -oE "ActivityRecord\{[^}]* ${package//./\\.}/[^ }]+ t[0-9]+" <<< "$dump" | grep -oE 't[0-9]+$' | sort -u | wc -l)
+	(( count > 0 )) || return 1
+	printf '%s\n' "$count"
+}
+
+# Says what to do when the browser of target $1 on the device with serial $2 refuses a new tab. A second
+# window causes that, but a browser with one window can refuse too, and then only a restart helps.
+ab_no_new_tab_advice() {
+	local target="$1" serial="$2" package="$EMULATOR_CDP_PACKAGE" windows="" restart
+	[[ "$target" == phone ]] && package="$CDP_PACKAGE"
+	windows=$(package_task_count "$serial" "$package") || windows=""
+	if [[ "$target" == phone ]]; then
+		restart='Stop and tell the user: the browser on the phone needs a restart.'
+	else
+		restart='Restart it, then open again: agent-android emulator restart-browser'
+	fi
+	if [[ "$windows" == 1 ]]; then
+		printf 'The browser on the %s refuses new tabs although it has one window. %s\n' "$target" "$restart" >&2
+	elif [[ -n "$windows" ]]; then
+		printf 'The browser on the %s refuses new tabs, which happens when it has a second window; it has %s. Stop and tell the user: close the other window in the browser menu, under Manage windows.\n' "$target" "$windows" >&2
+	else
+		printf 'The browser on the %s refuses new tabs, and its windows could not be counted. With a second window, stop and tell the user: close the other window in the browser menu, under Manage windows. With one window: %s\n' "$target" "$restart" >&2
+	fi
 }
 
 # Closes what agents left behind on target $1 (browser port $2) after their process ended: their tabs,
@@ -2722,7 +2784,8 @@ cmd_ab() {
 			fi
 			printf '%s\n' "$out"
 			if [[ "$out" == *"Could not create a Tab"* ]]; then
-				printf 'The browser on the %s refuses new tabs, which happens when it has a second window. Stop and tell the user: close the other window in the browser menu, under Manage windows.\n' "$target" >&2
+				# Inside the turn, ANDROID_SERIAL names the turn's device.
+				ab_no_new_tab_advice "$target" "$ANDROID_SERIAL"
 			fi
 			# Also after a failed load: the session then sits on a tab that close must remove.
 			if id=$("${base[@]}" tab list --json 2>/dev/null | jq -r '.data.tabs[] | select(.active) | .targetId' 2>/dev/null) &&
@@ -2910,6 +2973,51 @@ cmd_emulator_update_browser_locked() {
 	printf '%s on the emulator is updated from %s to %s.\n' "$EMULATOR_CDP_LABEL" "$installed" "${tag#v}"
 }
 
+# Restarts the emulator's browser, inside a turn of its own unless it runs as the command of one.
+cmd_emulator_restart_browser() {
+	local took=0 rc
+	if [[ -z "$EMULATOR_LOCK_FD" ]] && ! ab_in_turn emulator; then
+		if take_emulator_lock "$EMULATOR_TURN_WAIT"; then
+			took=1
+		else
+			rc=$?
+			(( rc == EMULATOR_BUSY_STATUS )) && report_busy
+			return "$rc"
+		fi
+	fi
+	if restart_emulator_browser; then rc=0; else rc=$?; fi
+	(( took )) && release_emulator_lock
+	return "$rc"
+}
+
+# Stops the emulator's browser and starts it again with its DevTools, for a browser that refuses new tabs.
+# A restart reloads every tab, so it is refused while another agent has a tab open.
+restart_emulator_browser() {
+	local adb agent name=""
+	require_daily_emulator || return 1
+	adb=$(adb_bin) || return 1
+	if agent=$(ab_agent_process); then
+		name=$(ab_session_name emulator "$agent")
+	fi
+	if ab_other_agent_has_tab emulator "$EMULATOR_CDP_PORT" "$name"; then
+		printf 'Another agent has a tab open on the emulator, and a restart of %s would break its work. Nothing was restarted. Run the same command again later.\n' "$EMULATOR_CDP_LABEL" >&2
+		return "$EMULATOR_BUSY_STATUS"
+	fi
+	# The browser brings its tabs back under new ids that no record names: the caller's own tabs go first.
+	if [[ -n "$name" ]]; then
+		ab_close_target emulator "$name" "$EMULATOR_CDP_PORT" >/dev/null 2>&1 || true
+	fi
+	if ! run_bounded 10s 1s "$adb" -s "$EMULATOR_SERIAL" shell am force-stop "$EMULATOR_CDP_PACKAGE" >/dev/null 2>&1; then
+		printf 'Could not stop %s (%s) on %s.\n' "$EMULATOR_CDP_LABEL" "$EMULATOR_CDP_PACKAGE" "$EMULATOR_SERIAL" >&2
+		return 1
+	fi
+	if ! ensure_emulator_devtools "$EMULATOR_SERIAL"; then
+		printf '%s was stopped, but its DevTools did not come back. Run: agent-android emulator headless\n' "$EMULATOR_CDP_LABEL" >&2
+		return 1
+	fi
+	printf 'Restarted %s on the emulator. Open your tab again: agent-android open <url>\n' "$EMULATOR_CDP_LABEL"
+}
+
 cmd_emulator() {
 	local action="${1:-start}"
 	# Only MetaMask has a password; naming the wallet leaves room for another one.
@@ -2930,9 +3038,10 @@ cmd_emulator() {
 		headless) cmd_emulator_headless ;;
 		window) cmd_emulator_window ;;
 		update-browser) cmd_emulator_update_browser ;;
+		restart-browser) cmd_emulator_restart_browser ;;
 		stop) cmd_emulator_stop ;;
 		*)
-			printf 'Unknown emulator action: %s. Use start, window, headless, stop, unlock metamask or update-browser.\n' "$action" >&2
+			printf 'Unknown emulator action: %s. Use start, window, headless, stop, unlock metamask, update-browser or restart-browser.\n' "$action" >&2
 			return 2
 			;;
 	esac

@@ -15,6 +15,8 @@ case "${1:-} ${2:-}" in
 		printf '{"success":true,"data":{"sessions":[%s]}}\n' "$(sed 's/.*/"&"/' "$d/ab_sessions" 2>/dev/null | paste -sd,)" ;;
 	"open "*|"tab new")
 		if [ "$1" = open ] && [ -e "$d/ab_tab_gone" ]; then echo "tab_gone: bound tab is gone"; exit 1; fi
+		# A browser that refuses new tabs: nothing opens and the session gets no tab.
+		if [ -e "$d/ab_no_new_tab" ]; then echo "CDP error (Target.createTarget): Could not create a Tab"; exit 1; fi
 		grep -qx "$sess" "$d/ab_sessions" 2>/dev/null || echo "$sess" >> "$d/ab_sessions"
 		n=$(( $(cat "$d/ab_n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$d/ab_n"
 		echo "TARGET$n" > "$d/ab_target_$sess"; echo "TARGET$n" >> "$d/cdp_targets"

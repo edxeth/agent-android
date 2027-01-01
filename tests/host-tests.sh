@@ -537,5 +537,41 @@ $S unlock metamask >/dev/null 2>&1; check "password with a space refused" '[ $? 
 printf 'PASSWORD=a\nPASSWORD=b\n' > "$tmp/home/.local/share/android-wallets/emulator-test-wallets.txt"; reset
 $S unlock metamask >/dev/null 2>&1; check "two PASSWORD lines refused" '[ $? -ne 0 ]'
 
+# Requirement (issue 2): when the browser refuses a new tab, the advice follows the number of its windows:
+# with one window it names the restart, with two the window to close.
+export PI_SESSION_ID=agent-nt
+reset; touch "$tmp/fake/ab_no_new_tab"
+out=$($A open http://x 2>&1); rc=$?
+check "refused tab with one window: the advice names the restart" '[ $rc -ne 0 ] && [[ "$out" == *"emulator restart-browser"* ]] && [[ "$out" != *"Manage windows"* ]]'
+reset; touch "$tmp/fake/ab_no_new_tab"
+printf '  * Hist  #0: ActivityRecord{2 u0 com.brave.browser/org.chromium.chrome.browser.ChromeTabbedActivity t2}\n' > "$tmp/fake/activities"
+out=$($A open http://x 2>&1)
+check "refused tab with two windows: the advice names the window to close" '[[ "$out" == *"Manage windows"* ]] && [[ "$out" != *"restart-browser"* ]]'
+
+# Requirement (issue 2): restart-browser stops the emulator's browser and brings its DevTools back, closes
+# the caller's own tab first, and restarts nothing while another agent has a tab open. An agent whose
+# open was refused has no tab and blocks no restart.
+reset; $A open http://x >/dev/null 2>&1
+$S restart-browser >/dev/null 2>&1; rc=$?
+check "restart-browser stops the browser and closes the caller's tab first" '[ $rc -eq 0 ] && grep -q "shell am force-stop com.brave.browser" "$tmp/fake/calls" && [ ! -s "$tmp/fake/cdp_targets" ]'
+reset; PI_SESSION_ID=agent-other $A open http://x >/dev/null 2>&1
+$S restart-browser >/dev/null 2>&1; rc=$?
+check "restart-browser refuses with exit 3 while another agent has a tab open" '[ $rc -eq 3 ] && ! grep -q "force-stop" "$tmp/fake/calls"'
+PI_SESSION_ID=agent-other $A close >/dev/null 2>&1
+$S restart-browser >/dev/null 2>&1; rc=$?
+check "restart-browser runs once the other agent closed its tab" '[ $rc -eq 0 ] && grep -q "force-stop com.brave.browser" "$tmp/fake/calls"'
+reset; touch "$tmp/fake/ab_no_new_tab"; PI_SESSION_ID=agent-other $A open http://x >/dev/null 2>&1
+$S restart-browser >/dev/null 2>&1; rc=$?
+check "an agent whose open was refused does not block the restart" '[ $rc -eq 0 ] && grep -q "force-stop com.brave.browser" "$tmp/fake/calls"'
+# Requirement (issue 2): a restart as the command of the caller's own turn does not wait for that turn, and
+# a restart during which the emulator leaves ADB (a crash) fails at once and says so.
+reset; touch "$tmp/fake/gone_after_stop"
+out=$(timeout 20 $S restart-browser 2>&1); rc=$?
+check "restart-browser stops waiting when the emulator leaves ADB" '[ $rc -eq 1 ] && [[ "$out" == *"left ADB"* ]]'
+reset
+timeout 20 $T turn -- "$script" emulator restart-browser >/dev/null 2>&1; rc=$?
+check "restart-browser inside the caller's turn takes no second turn" '[ $rc -eq 0 ] && grep -q "force-stop com.brave.browser" "$tmp/fake/calls"'
+unset PI_SESSION_ID
+
 echo "passed $pass, failed $fail"
 [ $fail -eq 0 ]

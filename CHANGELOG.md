@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `agent-android emulator restart-browser` for a browser that refuses new tabs. It closes the caller's own tabs first and refuses while another agent has a tab open ([#2](https://github.com/edxeth/agent-android/issues/2)).
+
+### Fixed
+
+- Fixed the advice for "Could not create a Tab", which always asked to close a second browser window. It now counts the browser's windows and names a restart when only one is open ([#2](https://github.com/edxeth/agent-android/issues/2)).
+- Fixed `agent-android help`, which did not mention video recording. It now shows `record start` and `record stop` and says to keep a recording inside one turn ([#1](https://github.com/edxeth/agent-android/issues/1)).
+- Fixed a wait of up to several minutes for the browser's DevTools after the emulator crashed. The wait now ends as soon as ADB no longer lists the emulator and names the emulator log.
+
 ## [0.1.0] - 2026-12-13
 
 ### New Features

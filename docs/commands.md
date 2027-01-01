@@ -35,7 +35,7 @@ The wrapper selects the session, debugging port, and tab. It requires `agent-bro
 - `--wait` limits the lock wait to 0 through 999999 seconds. The default is 50.
 - `--max` limits the command to 1 through 999999 seconds. The default is 120. It does not limit emulator boot time.
 
-`open`, `screenshot`, `front`, `pdf`, and `record` take a turn automatically unless already in one. Related actions and direct device input can share an explicit turn.
+`open`, `screenshot`, `front`, `pdf`, and `record` take a turn automatically unless already in one. Related actions and direct device input can share an explicit turn. Keep `record start` and `record stop` inside one explicit turn: an automatic turn ends when `record start` returns, and another agent can then take the screen during the recording.
 
 ## Emulator
 
@@ -48,9 +48,10 @@ The wrapper selects the session, debugging port, and tab. It requires `agent-bro
 | `window` | Shows the emulator or its mirror and returns. |
 | `stop` | Refuses to stop during a turn. Requests Android shutdown first. Forced fallback with `emu kill` can lose unsaved data. |
 | `update-browser` | Checks full Brave releases on GitHub and verifies the APK checksum before installation. A first install leaves Brave closed for the owner's privacy choices. |
+| `restart-browser` | Stops Brave and starts it again, for a browser that refuses new tabs with one window open. Closes the caller's own tabs first. Exits `3` and restarts nothing while another agent has a tab open. |
 | `unlock metamask` | Restarts MetaMask and uses the local test wallet's `PASSWORD=` entry. Setup provides neither the app nor the password. |
 
-Startup, window display, and browser updates wait up to 120 seconds for the lock. Wallet unlock waits up to 50 seconds. On systems with both AMD and NVIDIA graphics, the launcher selects the Radeon Vulkan driver if available. Otherwise it uses the host drivers. The Arch package for Radeon Vulkan is `vulkan-radeon`.
+Startup, window display, and browser updates wait up to 120 seconds for the lock. Wallet unlock and browser restart wait up to 50 seconds. On systems with both AMD and NVIDIA graphics, the launcher selects the Radeon Vulkan driver if available. Otherwise it uses the host drivers. The Arch package for Radeon Vulkan is `vulkan-radeon`.
 
 ## Physical phone
 
